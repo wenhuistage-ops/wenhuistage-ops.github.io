@@ -1038,3 +1038,26 @@ describe('C 組新錯誤碼五語齊全', () => {
     expect(dict.ERR_BREAK_OVERLAP).toMatch(/\{a\}[\s\S]*\{b\}/);
   });
 });
+
+// ------------------------------------------------ F1 / F2 管理員修改
+describe('F1/F2 updateAttendanceAsAdmin（不可改到未來、不可繞過同日重複請假）', () => {
+  const SRC = fs.readFileSync(path.join(__dirname, '../firebase-functions/functions/src/updateAttendanceAsAdmin.js'), 'utf8');
+  const needs = new Function(
+    `${grab(HELPERS_SRC, 'function adminLeaveEditNeedsCheck(oldAudit, newAudit, dateChanged)')}; return adminLeaveEditNeedsCheck;`
+  )();
+
+  it('已退回改成已核准／待審 → 要查同日假單', () => {
+    expect(needs('x', 'v', false)).toBe(true);
+    expect(needs('x', '?', false)).toBe(true);
+  });
+  it('有效假單改日期 → 要查；只改備註或改成已退回 → 不用', () => {
+    expect(needs('v', undefined, true)).toBe(true);
+    expect(needs('v', undefined, false)).toBe(false);
+    expect(needs('?', 'x', true)).toBe(false);
+    expect(needs('x', undefined, true)).toBe(false);
+  });
+  it('原始碼：非假單的時間走 checkMakeupTime，假單走 hasActiveLeave', () => {
+    expect(SRC).toMatch(/adjustmentType !== "系統請假記錄"[\s\S]{0,120}checkMakeupTime\(newDate, \{ isAdmin: true \}\)/);
+    expect(SRC).toMatch(/adminLeaveEditNeedsCheck\(old\.audit, updateData\.audit, !!newDate\)[\s\S]{0,600}ERR_LEAVE_DUPLICATE/);
+  });
+});

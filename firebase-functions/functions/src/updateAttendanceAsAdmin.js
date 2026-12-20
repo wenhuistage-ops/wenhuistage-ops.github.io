@@ -30,6 +30,7 @@
  * 回傳：
  *   成功：{ ok: true, code: 'UPDATE_ATTENDANCE_SUCCESS' }
  *   失敗：'ERR_NOT_FOUND' | 'ERR_NO_PERMISSION' | 'ERR_INVALID_DATETIME' | 'ERR_NO_FIELDS_TO_UPDATE'
+ *         | 'ERR_PUNCH_TIME_FUTURE' | 'ERR_LEAVE_DUPLICATE'
  */
 
 "use strict";
@@ -44,11 +45,15 @@ const {
   isValidDocId,
   isValidPunchType,
   isReasonableAttendanceDate,
+  checkMakeupTime,
+  hasActiveLeave,
+  adminLeaveEditNeedsCheck,
   CORS_ORIGINS,
 } = require("./_helpers");
 const {
   applyEventToMonthly,
   invalidateMonthlyCacheForDate,
+  taipeiDayBounds,
 } = require("./_attendance");
 
 const VALID_AUDIT = new Set(["?", "v", "x"]);
@@ -88,6 +93,11 @@ module.exports = onCall(
       // attendanceMonthly 聚合 doc（每個新月 ~50 reads）。
       if (!isReasonableAttendanceDate(newDate)) {
         return { ok: false, code: "ERR_INVALID_DATETIME" };
+      }
+      // F1：打卡／補卡的時間不可改到未來（假單可以是未來日期）
+      if (old.adjustmentType !== "系統請假記錄") {
+        const timeErr = checkMakeupTime(newDate, { isAdmin: true });
+        if (timeErr) return { ok: false, code: timeErr.code };
       }
       updateData.timestamp = admin.firestore.Timestamp.fromDate(newDate);
     }
@@ -147,6 +157,23 @@ module.exports = onCall(
 
     const oldDate = old.timestamp?.toDate?.() || old.timestamp;
     const targetUserId = old.userId;
+
+    // F2：把已退回的假單改回待審／已核准（或改日期）時，同日不可已有別張有效假單。
+    // ponytail: 檢查與寫入沒包 transaction；只有管理員手動操作，併發機率極低。
+    if (
+      old.adjustmentType === "系統請假記錄" && targetUserId &&
+      adminLeaveEditNeedsCheck(old.audit, updateData.audit, !!newDate)
+    ) {
+      const { dayStart, dayEnd } = taipeiDayBounds(newDate || oldDate);
+      const daySnap = await db
+        .collection(COLLECTIONS.ATTENDANCE)
+        .where("userId", "==", targetUserId)
+        .where("timestamp", ">=", dayStart)
+        .where("timestamp", "<", dayEnd)
+        .get();
+      const others = daySnap.docs.filter((doc) => doc.id !== id).map((doc) => doc.data());
+      if (hasActiveLeave(others)) return { ok: false, code: "ERR_LEAVE_DUPLICATE" };
+    }
 
     await ref.update(updateData);
 

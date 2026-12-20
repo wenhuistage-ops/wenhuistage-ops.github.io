@@ -889,6 +889,10 @@
       if (p.timestamp !== undefined) {
         var nd = new Date(p.timestamp);
         if (!isReasonableAttendanceDate(nd)) return { ok: false, code: 'ERR_INVALID_DATETIME' };
+        if (d.adjustmentType !== '系統請假記錄') { // F1
+          var te = checkMakeupTime(nd, { isAdmin: true });
+          if (te) return { ok: false, code: te.code };
+        }
         upd.timestamp = nd.getTime();
       }
       if (p.type !== undefined && p.type !== '') {
@@ -903,6 +907,14 @@
       }
       if (p.locationName !== undefined) upd.locationName = clampText(p.locationName);
       if (!Object.keys(upd).length) return { ok: false, code: 'ERR_NO_FIELDS_TO_UPDATE', msg: '沒有指定要更新的欄位' };
+      if (d.adjustmentType === '系統請假記錄') { // F2
+        var ra = upd.audit || d.audit;
+        if ((ra === '?' || ra === 'v') && (d.audit === 'x' || upd.timestamp !== undefined)) {
+          var dk = dayKeyOf(upd.timestamp !== undefined ? upd.timestamp : d.timestamp);
+          var others = state.attendance.filter(function (x) { return x !== d && x.userId === d.userId && dayKeyOf(x.timestamp) === dk; });
+          if (hasActiveLeave(others)) return { ok: false, code: 'ERR_LEAVE_DUPLICATE' };
+        }
+      }
       upd.editedByAdmin = a.user.userId;
       upd.editedAt = Date.now();
       Object.assign(d, upd);

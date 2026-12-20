@@ -390,6 +390,19 @@ function hasActiveLeave(dayRecords) {
 }
 
 /**
+ * F2：管理員改假單時，是否需要重查「同日有沒有別張有效假單」。
+ * 只有「改完後是待審／已核准」且（原本是已退回，或日期有變）才需要。
+ * @param {string} oldAudit 原本的 audit
+ * @param {string|undefined} newAudit 這次要改成的 audit（沒改就 undefined）
+ * @param {boolean} dateChanged 這次有沒有改時間
+ */
+function adminLeaveEditNeedsCheck(oldAudit, newAudit, dateChanged) {
+  const result = newAudit || oldAudit;
+  if (result !== "?" && result !== "v") return false;
+  return oldAudit === "x" || !!dateChanged;
+}
+
+/**
  * C3：找出第一組重疊的休息時段（頭尾相接不算重疊，例如 12:00–13:00 與 13:00–13:30）。
  * @param {Array<{name:string,start:string,end:string}>} breaks start/end 為已驗證的 'HH:MM'
  * @returns {null | { a: string, b: string }} 重疊的兩段名稱；沒有重疊回 null
@@ -936,6 +949,7 @@ module.exports = {
   MAKEUP_MAX_BACKDAYS,
   checkMakeupTime,
   hasActiveLeave,
+  adminLeaveEditNeedsCheck,
   findBreakOverlap,
   ownPendingRequestError,
   clampText,
