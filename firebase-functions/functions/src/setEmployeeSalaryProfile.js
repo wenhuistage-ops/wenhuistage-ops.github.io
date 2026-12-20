@@ -3,8 +3,8 @@
  *
  * 寫入：employees/{userId} 的下列欄位（merge）：
  *   salaryType            'monthly' | 'hourly'
- *   monthlySalary         數字（NT$，monthly 模式必填，須 ≥ 29500 = 2026 基本工資）
- *   hourlyRate            數字（NT$，hourly 模式必填）
+ *   monthlySalary         數字（NT$，monthly 模式必填，須 ≥ 當年基本月薪）
+ *   hourlyRate            數字（NT$，hourly 模式必填，須 ≥ 當年基本時薪）
  *   laborInsuranceGrade   1–11（2026 勞保投保薪資分級表實際級數，見 MAX_LABOR_GRADE）
  *   hasLaborPension       boolean（是否提繳勞退）
  *   laborPensionRate      0–6（員工自願提繳率 %）
@@ -22,8 +22,16 @@
 const { onCall } = require("firebase-functions/v2/https");
 const { CORS_ORIGINS, admin, db, verifyAdmin } = require("./_helpers");
 
-// 2026/01/01 起基本月薪 29,500（與 js/labor-hours.js 同步；每年元旦前手動更新）
-const MIN_MONTHLY_WAGE = 29500;
+// 逐年基本工資 [月薪, 時薪]。與 js/labor-hours.js 的 LABOR_YEARLY 同步
+// （tests/labor-hours.test.js 會比對）；每年元旦前加一筆，不要改舊年度。
+const MIN_WAGE_BY_YEAR = { 2026: [29500, 196], 2027: [30900, 205] };
+/** 今年（台北時間）適用的基本工資；沒有今年的資料就用最新一筆 */
+function currentMinWage() {
+  const year = new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear();
+  const years = Object.keys(MIN_WAGE_BY_YEAR).map(Number).sort((a, b) => a - b);
+  const hit = years.filter((y) => y <= year).pop() || years[0];
+  return { monthly: MIN_WAGE_BY_YEAR[hit][0], hourly: MIN_WAGE_BY_YEAR[hit][1] };
+}
 // 單一金額欄位上限（防 Number('1e400')=Infinity 溢位與誤填數千萬）。
 // ponytail: 固定上限即可，真有超出者再調此常數。
 const MAX_MONEY = 10000000;
@@ -56,6 +64,7 @@ module.exports = onCall(
       return { ok: false, code: "ERR_MISSING_USER_ID", msg: "userId 格式不正確" };
     }
 
+    const minWage = currentMinWage();
     const update = {
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedBy: auth.user?.userId || "",
@@ -94,11 +103,12 @@ module.exports = onCall(
       if (!Number.isFinite(s) || s < 0 || s > MAX_MONEY) {
         return { ok: false, code: "ERR_INVALID_MONTHLY_SALARY", msg: "monthlySalary must be finite number 0..MAX_MONEY" };
       }
-      if (s > 0 && s < MIN_MONTHLY_WAGE) {
+      // 時薪制員工的月薪欄只是殘留值，不檢查下限
+      if (data.salaryType !== "hourly" && s > 0 && s < minWage.monthly) {
         return {
           ok: false,
           code: "ERR_BELOW_MIN_WAGE",
-          msg: `monthlySalary must be ≥ ${MIN_MONTHLY_WAGE} (2026 minimum wage) or 0 to clear`,
+          msg: `monthlySalary must be ≥ ${minWage.monthly} (minimum wage) or 0 to clear`,
         };
       }
       update.monthlySalary = s;
@@ -109,6 +119,14 @@ module.exports = onCall(
       const r = Number(data.hourlyRate);
       if (!Number.isFinite(r) || r < 0 || r > MAX_MONEY) {
         return { ok: false, code: "ERR_INVALID_HOURLY_RATE", msg: "hourlyRate must be finite number 0..MAX_MONEY" };
+      }
+      // 只在明確是時薪制時檢查（月薪制員工的時薪欄可能是殘留值）
+      if (data.salaryType === "hourly" && r > 0 && r < minWage.hourly) {
+        return {
+          ok: false,
+          code: "ERR_BELOW_MIN_WAGE",
+          msg: `hourlyRate must be ≥ ${minWage.hourly} (minimum wage) or 0 to clear`,
+        };
       }
       update.hourlyRate = r;
     }

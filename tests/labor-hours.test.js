@@ -16,9 +16,18 @@ const {
   calcWorkHoursFromShifts,
   aggregateMonthLaborStats,
   monthlyToHourly,
-  inferGradeFromSalary,
-  calcEmployeeDeductions,
+  calcEmployeeDeductions: _calcDed,
+  inferGradeFromSalary: _inferGrade,
+  LABOR_YEARLY,
+  laborYearConfig,
+  laborGradesForYear,
+  insuredSalaryForGrade,
+  gradeCodeForSalary,
 } = require('../js/labor-hours.js');
+
+// 既有測試鎖的是 2026 年的數字：固定帶年度，免得跨年後預設年度變了全部失敗
+const inferGradeFromSalary = (s, year = 2026) => _inferGrade(s, year);
+const calcEmployeeDeductions = (s, p, opts = {}) => _calcDed(s, p, { year: 2026, ...opts });
 
 describe('工時計算 - 補打卡審核狀態過濾', () => {
   const inAt = (time, extra = {}) => ({ time, type: '上班', ...extra });
@@ -646,5 +655,70 @@ describe('calcEmployeeDeductions - 員工自付勞健保與勞退', () => {
       const d = calcEmployeeDeductions(s, p);
       expect(d.total).toBe(d.labor + d.health + d.pension);
     });
+  });
+});
+
+describe('逐年法定數字（基本工資 / 勞保費率 / 分級表依薪資年度選用）', () => {
+  test('2026：基本工資 29,500 / 196；2027：30,900 / 205', () => {
+    expect(laborYearConfig(2026)).toMatchObject({ year: 2026, minMonthly: 29500, minHourly: 196 });
+    expect(laborYearConfig(2027)).toMatchObject({ year: 2027, minMonthly: 30900, minHourly: 205 });
+  });
+
+  test('沒有該年度資料 → 用不超過它的最新一年；比最早還早用最早一年', () => {
+    expect(laborYearConfig(2031).year).toBe(2027);
+    expect(laborYearConfig(2020).year).toBe(2026);
+  });
+
+  test('每年分級表第 1 級 = 該年基本工資、最高級 45,800、金額遞增', () => {
+    Object.keys(LABOR_YEARLY).forEach((y) => {
+      const g = laborGradesForYear(y).map((x) => x.salary);
+      expect(g[0]).toBe(LABOR_YEARLY[y].minMonthly);
+      expect(g[g.length - 1]).toBe(45800);
+      expect([...g].sort((a, b) => a - b)).toEqual(g);
+    });
+    expect(laborGradesForYear(2026)).toHaveLength(11);
+    expect(laborGradesForYear(2027)).toHaveLength(10);   // 官方刪掉 30,300 那級
+  });
+
+  test('2027 月薪 30,900 → 第 1 級 30,900（不可套到 31,800）', () => {
+    expect(_inferGrade(30900, 2027)).toEqual({ grade: 1, salary: 30900 });
+    expect(_inferGrade(30901, 2027)).toEqual({ grade: 2, salary: 31800 });
+  });
+
+  test('2027 勞保費率 12%：對照勞保局分擔金額表（30,900 級本國 803、外籍 742）', () => {
+    expect(_calcDed(30900, 0, { year: 2027 })).toEqual({ labor: 803, health: 479, pension: 0, total: 1282 });
+    expect(_calcDed(30900, 0, { year: 2027, nationality: 'foreign' }).labor).toBe(742);
+    expect(_calcDed(45800, 0, { year: 2027 }).labor).toBe(1191);
+    // 同一投保金額，2026 仍用舊費率（一月補匯出十二月薪資）
+    expect(_calcDed(45800, 0, { year: 2026 }).labor).toBe(1145);
+  });
+
+  test('員工存的等級代碼跨年不位移：金額相同的級距照舊，低於新基本工資的往上靠', () => {
+    expect(insuredSalaryForGrade(1, 2026)).toBe(29500);
+    expect(insuredSalaryForGrade(1, 2027)).toBe(30900);   // 29,500 → 逕調 30,900
+    expect(insuredSalaryForGrade(2, 2027)).toBe(30900);   // 30,300 → 逕調 30,900
+    expect(insuredSalaryForGrade(4, 2026)).toBe(33300);
+    expect(insuredSalaryForGrade(4, 2027)).toBe(33300);   // 不可變成 34,800
+    expect(insuredSalaryForGrade(11, 2027)).toBe(45800);
+    expect(insuredSalaryForGrade(null, 2027)).toBe(0);
+    expect(insuredSalaryForGrade(99, 2027)).toBe(0);
+  });
+
+  test('投保金額 ↔ 等級代碼來回一致（每個年度的每一級）', () => {
+    Object.keys(LABOR_YEARLY).forEach((y) => {
+      laborGradesForYear(y).forEach(({ salary }) => {
+        expect(insuredSalaryForGrade(gradeCodeForSalary(salary), y)).toBe(salary);
+      });
+    });
+  });
+
+  test('後端 setEmployeeSalaryProfile 的基本工資表與前端一致', () => {
+    const src = require('fs').readFileSync(
+      require('path').join(__dirname, '../firebase-functions/functions/src/setEmployeeSalaryProfile.js'), 'utf8');
+    const m = src.match(/const MIN_WAGE_BY_YEAR = (\{[^}]*\});/);
+    const backend = new Function(`return ${m[1]}`)();
+    const frontend = Object.fromEntries(
+      Object.entries(LABOR_YEARLY).map(([y, c]) => [y, [c.minMonthly, c.minHourly]]));
+    expect(backend).toEqual(frontend);
   });
 });

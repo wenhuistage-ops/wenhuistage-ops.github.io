@@ -58,14 +58,11 @@ const LABOR_CONSTANTS = {
         REGULAR: 2,                 // 例假日逾 8 小時（× 2 倍時薪）
     },
 
-    // --- 基本工資（2026/01/01 起，勞動部公告）---
-    MIN_MONTHLY_WAGE: 29500,
-    MIN_HOURLY_WAGE: 190,
+    // 基本工資、勞保費率、勞保分級表每年不同 → 見下方 LABOR_YEARLY / laborYearConfig(year)
 
-    // --- 保險費率（僅供顯示／Excel 公式使用，實際扣繳走 EMPLOYEE_CONTRIBUTION_RATES）---
+    // --- 不分年度的保險參數 ---
     INSURANCE: {
-        LABOR_TOTAL_TAIWANESE: 0.125,   // 普通事故 11.5% + 就業保險 1%
-        LABOR_TOTAL_FOREIGN: 0.115,     // 外籍不適用就保法 §5
+        EMPLOYMENT_TOTAL: 0.01,         // 就業保險 1%（外籍不適用，就保法 §5）
         LABOR_EMPLOYEE_SHARE: 0.20,     // 員工自付 20%
         HEALTH_TOTAL: 0.0517,           // 健保一般保險費率
         HEALTH_EMPLOYEE_SHARE: 0.30,    // 員工自付 30%
@@ -443,105 +440,105 @@ function monthlyToHourly(monthlySalary) {
 }
 
 // ============================================================
-// 勞保投保薪資分級表（2026 年）
-// 資料來源：勞動部勞工保險局公告
-// 每年 1/1 可能調整，更新時請改下面陣列並更新 LABOR_RATES_YEAR
+// 逐年法定數字：基本工資、勞保費率、勞保投保薪資分級表
+//
+// ⚠️ 每年元旦前加一筆新年度（不要改舊年度：一月還要匯出十二月的薪資）：
+//   基本工資：勞動部公告
+//   勞保分級表 / 費率：https://www.bli.gov.tw/0005475.html
+//   健保費率：https://www.nhi.gov.tw/ch/np-2571-1.html （變動時改 LABOR_CONSTANTS.INSURANCE.HEALTH_TOTAL）
+//   同步：firebase-functions/functions/src/setEmployeeSalaryProfile.js 的 MIN_WAGE_BY_YEAR
+//        （tests/labor-hours.test.js 會比對兩邊是否一致）
+//
+// 員工自付率刻意寫字面值（0.025 / 0.023…），不寫成 0.115 * 0.20：
+// 浮點乘積差一個 ulp，Math.round 在邊界級距會差 1 元。
 // ============================================================
-
-const LABOR_RATES_YEAR = 2026;
-
-// 2026/01/01 起適用（勞動部 114.11.21 勞動保 2 字第 1140091863 號令發布）
-// 來源 PDF：勞工保險普通事故保險費分擔金額表(自115年1月1日起適用)
-// 共 11 級，第 1 級為基本工資 29,500 元，最高級 45,800 元
-const LABOR_INSURANCE_GRADES = [
-    { grade: 1, salary: LABOR_CONSTANTS.MIN_MONTHLY_WAGE },   // 基本工資（2026/01/01 起 29,500）
-    { grade: 2, salary: 30300 },
-    { grade: 3, salary: 31800 },
-    { grade: 4, salary: 33300 },
-    { grade: 5, salary: 34800 },
-    { grade: 6, salary: 36300 },
-    { grade: 7, salary: 38200 },
-    { grade: 8, salary: 40100 },
-    { grade: 9, salary: 42000 },
-    { grade: 10, salary: 43900 },
-    { grade: 11, salary: 45800 },  // 最高級
-];
+const LABOR_YEARLY = {
+    // 2026：勞動部 114.11.21 勞動保 2 字第 1140091863 號令；基本工資 29,500 / 196
+    2026: {
+        minMonthly: 29500, minHourly: 196,
+        laborOrdinary: 0.115,          // 勞保普通事故費率
+        laborEmployeeTw: 0.025,        // (11.5% + 就保 1%) × 20%
+        laborEmployeeForeign: 0.023,   // 11.5% × 20%
+        grades: [29500, 30300, 31800, 33300, 34800, 36300, 38200, 40100, 42000, 43900, 45800],
+    },
+    // 2027：勞動部 115.11.17 勞動保 2 字第 1150092891 號令；基本工資 30,900 / 205；勞保費率 12%
+    2027: {
+        minMonthly: 30900, minHourly: 205,
+        laborOrdinary: 0.12,
+        laborEmployeeTw: 0.026,        // (12% + 就保 1%) × 20%
+        laborEmployeeForeign: 0.024,   // 12% × 20%
+        grades: [30900, 31800, 33300, 34800, 36300, 38200, 40100, 42000, 43900, 45800],
+    },
+};
 
 /**
- * 依月薪自動推算勞保投保等級
- * @returns {{ grade, salary }} 等級代碼 + 該等級的月投保薪資
+ * 取某年度的法定數字。沒有該年度 → 用不超過它的最新一年（都沒有就用最早一年）。
+ * @param {number} [year] 西元年；省略 = 今年
  */
-function inferGradeFromSalary(monthlySalary) {
-    const s = Number(monthlySalary) || 0;
-    if (s <= 0) return LABOR_INSURANCE_GRADES[0];
-    for (const g of LABOR_INSURANCE_GRADES) {
-        if (s <= g.salary) return g;
-    }
-    return LABOR_INSURANCE_GRADES[LABOR_INSURANCE_GRADES.length - 1];
+function laborYearConfig(year) {
+    const y = Number(year) || new Date().getFullYear();
+    const years = Object.keys(LABOR_YEARLY).map(Number).sort((a, b) => a - b);
+    const hit = years.filter((k) => k <= y).pop() || years[0];
+    return { year: hit, ...LABOR_YEARLY[hit] };
 }
 
-// ============================================================
-// 員工自付費率（2026 年起適用）
-//
-// ⚠️ 維護指引：政府每年元旦前公告新費率／新級距，請手動檢查並更新：
-//   勞保：https://www.bli.gov.tw/0005475.html （勞保局 - 投保薪資分級表）
-//   健保：https://www.nhi.gov.tw/ch/np-2571-1.html （健保署 - 保險費負擔金額表）
-//   基本工資：勞動部公告
-//
-// 同步檢查清單（每年元旦前）：
-//   [ ] LABOR_INSURANCE_GRADES（勞保分級表）
-//   [ ] laborInsuranceTaiwanese / laborInsuranceForeign 費率
-//   [ ] healthInsurance 費率（健保署公告，跟著健保總費率動）
-//   [ ] LABOR_CONSTANTS.MIN_MONTHLY_WAGE / MIN_HOURLY_WAGE（本檔上方；admin.js 引用）
-//   [ ] MIN_MONTHLY_WAGE（firebase-functions/setEmployeeSalaryProfile.js）
-//   [ ] index.html / i18n/*.json 的「2026 基本工資 X 元」文字
-// ============================================================
+/** 某年度的勞保分級表 → [{ grade, salary }]（grade 是該年度官方級數） */
+function laborGradesForYear(year) {
+    return laborYearConfig(year).grades.map((salary, i) => ({ grade: i + 1, salary }));
+}
 
-const EMPLOYEE_CONTRIBUTION_RATES = {
-    // 本國勞工（2026/01/01 起）：
-    //   勞保普通事故 11.5% + 就業保險 1% = 12.5%
-    //   員工自付 20% → 2.5%
-    laborInsuranceTaiwanese: 0.025,
+// employees.laborInsuranceGrade 存的「代碼」固定對應這張 2026 表，不隨年度改號。
+// 2027 起官方刪掉 30,300 那級、級數往前遞移；代碼若跟著改號，舊資料會全部錯一級。
+// ponytail: 之後若新增 45,800 以上的級距，這張代碼表表示不了 → 改成直接存投保金額
+const LABOR_INSURANCE_GRADES = LABOR_YEARLY[2026].grades.map((salary, i) => ({ grade: i + 1, salary }));
 
-    // 外籍勞工（2026/01/01 起）：
-    //   不適用就業保險法（就保法 §5 限定 ROC 國籍）
-    //   只有勞保普通事故 11.5%，員工自付 20% → 2.3%
-    laborInsuranceForeign: 0.023,
+/**
+ * 依月薪推算該年度的勞保投保級距
+ * @returns {{ grade, salary }} 該年度級數 + 月投保薪資
+ */
+function inferGradeFromSalary(monthlySalary, year) {
+    const grades = laborGradesForYear(year);
+    const s = Number(monthlySalary) || 0;
+    return grades.find((g) => s <= g.salary) || grades[grades.length - 1];
+}
 
-    // 健保（2026 維持 2025 費率，未調漲）：
-    //   一般保險費率 5.17%，員工自付 30%
-    //   官方公式：投保金額 × 5.17% × 30% × (本人 + 眷屬人數)
-    //   以本人 1 口計算 → 0.0517 × 0.30 = 0.01551（不是 0.0155）
-    //
-    //   ⚠️ 健保不分國籍（外籍員工同樣需強制納保）
-    //   ⚠️ 精度提醒：用 0.0155 在 29,500 級會少算 1 元（457 vs 官方 458）
-    //              因此明確用 5.17% × 30% 算，與官方表完全一致
-    //   TODO：未來若需支援眷屬，把「本人 + 眷屬人數」乘數加進來
-    healthInsurance: 0.0517 * 0.30, // = 0.01551
+/**
+ * 員工存的等級代碼 → 該年度實際的月投保薪資。
+ * 代碼金額低於該年度第 1 級時往上靠（同勞保局逕調：29,500 / 30,300 → 2027 的 30,900）。
+ */
+function insuredSalaryForGrade(code, year) {
+    const base = LABOR_INSURANCE_GRADES.find((g) => g.grade === Number(code));
+    return base ? inferGradeFromSalary(base.salary, year).salary : 0;
+}
 
-    // 勞退自提率由員工自選 0~6%
-    //   ⚠️ 一般外籍移工通常無勞退（雇主不需提繳 6%、員工亦無自提）
-    //   由 employees.hasLaborPension（依 nationality='foreign' 自動 false）控制
-};
+/** 月投保薪資 → 要存的等級代碼（金額不超過它的最高一級代碼） */
+function gradeCodeForSalary(salary) {
+    const s = Number(salary) || 0;
+    const hit = LABOR_INSURANCE_GRADES.filter((g) => g.salary <= s).pop();
+    return (hit || LABOR_INSURANCE_GRADES[0]).grade;
+}
 
 /**
  * 計算員工自付月扣繳金額
  *
- * @param {number} insuredSalary    勞保月投保薪資（=該員工的等級薪資）
+ * 健保官方公式：投保金額 × 5.17% × 30% ×（本人 + 眷屬人數），這裡以本人 1 口計；不分國籍。
+ * 外籍不適用就業保險，勞保自付率較低；一般外籍移工無勞退（由 hasLaborPension 控制）。
+ *
+ * @param {number} insuredSalary    勞保月投保薪資
  * @param {number} pensionRate      勞退自提率 % (0~6)
  * @param {object} opts
  *   @param {string} opts.nationality 'taiwanese' | 'foreign'（預設 taiwanese）
+ *   @param {number} opts.year        薪資所屬年度（省略 = 今年）
  * @returns {{ labor, health, pension, total }} 各項扣繳金額
  */
 function calcEmployeeDeductions(insuredSalary, pensionRate = 0, opts = {}) {
     const s = Number(insuredSalary) || 0;
     const p = Math.max(0, Math.min(6, Number(pensionRate) || 0));
-    const nationality = opts.nationality === 'foreign' ? 'foreign' : 'taiwanese';
-    const laborRate = nationality === 'foreign'
-        ? EMPLOYEE_CONTRIBUTION_RATES.laborInsuranceForeign
-        : EMPLOYEE_CONTRIBUTION_RATES.laborInsuranceTaiwanese;
+    const cfg = laborYearConfig(opts.year);
+    const laborRate = opts.nationality === 'foreign' ? cfg.laborEmployeeForeign : cfg.laborEmployeeTw;
     const labor = Math.round(s * laborRate);
-    const health = Math.round(s * EMPLOYEE_CONTRIBUTION_RATES.healthInsurance);
+    // 0.0517 * 0.30 = 0.01551（寫 0.0155 在 29,500 級會比官方表少 1 元）
+    const health = Math.round(s * (LABOR_CONSTANTS.INSURANCE.HEALTH_TOTAL * LABOR_CONSTANTS.INSURANCE.HEALTH_EMPLOYEE_SHARE));
     const pension = Math.round(s * (p / 100));
     return { labor, health, pension, total: labor + health + pension };
 }
@@ -561,7 +558,10 @@ if (typeof window !== 'undefined') {
     window.monthlyToHourly = monthlyToHourly;
     window.LABOR_INSURANCE_GRADES = LABOR_INSURANCE_GRADES;
     window.LABOR_CONSTANTS = LABOR_CONSTANTS;
-    window.EMPLOYEE_CONTRIBUTION_RATES = EMPLOYEE_CONTRIBUTION_RATES;
+    window.laborYearConfig = laborYearConfig;
+    window.laborGradesForYear = laborGradesForYear;
+    window.insuredSalaryForGrade = insuredSalaryForGrade;
+    window.gradeCodeForSalary = gradeCodeForSalary;
     window.inferGradeFromSalary = inferGradeFromSalary;
     window.calcEmployeeDeductions = calcEmployeeDeductions;
 }
@@ -581,8 +581,11 @@ if (typeof module !== 'undefined' && module.exports) {
         LABOR_INSURANCE_GRADES,
         inferGradeFromSalary,
         calcEmployeeDeductions,
-        EMPLOYEE_CONTRIBUTION_RATES,
-        LABOR_RATES_YEAR,
+        LABOR_YEARLY,
+        laborYearConfig,
+        laborGradesForYear,
+        insuredSalaryForGrade,
+        gradeCodeForSalary,
         LABOR_CONSTANTS,
     };
 }

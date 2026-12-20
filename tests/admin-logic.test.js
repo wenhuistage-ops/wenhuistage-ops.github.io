@@ -62,7 +62,7 @@ const leaveKinds = new Function('translations', `
 // ---------------------------------------------------------------
 // 勞基法常數：直接 require（labor-hours.js 有 module.exports）
 // ---------------------------------------------------------------
-const { LABOR_CONSTANTS, EMPLOYEE_CONTRIBUTION_RATES, LABOR_INSURANCE_GRADES,
+const { LABOR_CONSTANTS, LABOR_YEARLY, LABOR_INSURANCE_GRADES,
         monthlyToHourly } = require('../js/labor-hours.js');
 
 // ===============================================================
@@ -309,26 +309,25 @@ describe('勞基法常數集中後數值未變（薪資防呆）', () => {
   });
 
   it('2026 基本工資', () => {
-    expect(LABOR_CONSTANTS.MIN_MONTHLY_WAGE).toBe(29500);
-    expect(LABOR_CONSTANTS.MIN_HOURLY_WAGE).toBe(190);
-    // 分級表第 1 級 = 基本工資
-    expect(LABOR_INSURANCE_GRADES[0].salary).toBe(LABOR_CONSTANTS.MIN_MONTHLY_WAGE);
+    expect(LABOR_YEARLY[2026].minMonthly).toBe(29500);
+    expect(LABOR_YEARLY[2026].minHourly).toBe(196);
+    // 等級代碼表（固定對應 2026 表）第 1 級 = 2026 基本工資
+    expect(LABOR_INSURANCE_GRADES[0].salary).toBe(29500);
   });
 
   it('員工自付率沿用字面值（不可寫成乘式，浮點會差一個 ulp）', () => {
-    expect(EMPLOYEE_CONTRIBUTION_RATES.laborInsuranceTaiwanese).toBe(0.025);
-    expect(EMPLOYEE_CONTRIBUTION_RATES.laborInsuranceForeign).toBe(0.023);
-    expect(EMPLOYEE_CONTRIBUTION_RATES.healthInsurance).toBe(0.0517 * 0.30);
+    expect(LABOR_YEARLY[2026].laborEmployeeTw).toBe(0.025);
+    expect(LABOR_YEARLY[2026].laborEmployeeForeign).toBe(0.023);
+    expect(LABOR_YEARLY[2027].laborEmployeeTw).toBe(0.026);
+    expect(LABOR_YEARLY[2027].laborEmployeeForeign).toBe(0.024);
     // 佐證：外籍費率不能用乘式導出
-    expect(LABOR_CONSTANTS.INSURANCE.LABOR_TOTAL_FOREIGN
-           * LABOR_CONSTANTS.INSURANCE.LABOR_EMPLOYEE_SHARE)
-      .not.toBe(EMPLOYEE_CONTRIBUTION_RATES.laborInsuranceForeign);
+    expect(LABOR_YEARLY[2026].laborOrdinary * LABOR_CONSTANTS.INSURANCE.LABOR_EMPLOYEE_SHARE)
+      .not.toBe(LABOR_YEARLY[2026].laborEmployeeForeign);
   });
 
-  it('保險費率（顯示用）', () => {
+  it('保險費率（不分年度的部分）', () => {
     expect(LABOR_CONSTANTS.INSURANCE).toEqual({
-      LABOR_TOTAL_TAIWANESE: 0.125,
-      LABOR_TOTAL_FOREIGN: 0.115,
+      EMPLOYMENT_TOTAL: 0.01,
       LABOR_EMPLOYEE_SHARE: 0.20,
       HEALTH_TOTAL: 0.0517,
       HEALTH_EMPLOYEE_SHARE: 0.30,

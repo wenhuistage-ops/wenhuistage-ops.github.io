@@ -2310,9 +2310,8 @@ if (typeof window !== 'undefined') {
 const LABOR = (typeof LABOR_CONSTANTS !== 'undefined')
     ? LABOR_CONSTANTS
     : (typeof window !== 'undefined' ? window.LABOR_CONSTANTS : undefined);
-// 2026/01/01 起：基本月薪 29,500、基本時薪 190
-const MIN_MONTHLY_WAGE_2026 = LABOR.MIN_MONTHLY_WAGE;
-const MIN_HOURLY_WAGE_2026 = LABOR.MIN_HOURLY_WAGE;
+// 基本工資每年不同：一律問 labor-hours.js 的 laborYearConfig()（省略年度 = 今年）
+const _minWage = () => window.laborYearConfig();
 
 /**
  * 切換薪資制度顯示（monthly / hourly）
@@ -2363,10 +2362,10 @@ function _applyNationalityUI(nationality) {
 function _populateGradeOptions() {
     const sel = document.getElementById('salary-grade-select');
     if (!sel || sel.options.length > 1) return; // 已填過跳過
-    if (!Array.isArray(window.LABOR_INSURANCE_GRADES)) return;
-    window.LABOR_INSURANCE_GRADES.forEach((g) => {
+    // 選項顯示「今年」的官方分級表；value 放投保金額（存檔時再換成等級代碼）
+    window.laborGradesForYear().forEach((g) => {
         const opt = document.createElement('option');
-        opt.value = String(g.grade);
+        opt.value = String(g.salary);
         opt.textContent = t('LABOR_GRADE_OPTION', { grade: g.grade, salary: g.salary.toLocaleString() });
         sel.appendChild(opt);
     });
@@ -2401,8 +2400,23 @@ function _refreshSalaryPreview() {
             previewHourlyEl.textContent = hourly > 0 ? t('LABOR_HOURLY_UNIT', { hourly }) : '--';
         }
         if (minWageWarn) {
-            minWageWarn.style.display = (monthlyVal > 0 && monthlyVal < MIN_MONTHLY_WAGE_2026) ? 'block' : 'none';
+            minWageWarn.style.display = (monthlyVal > 0 && monthlyVal < _minWage().minMonthly) ? 'block' : 'none';
         }
+    }
+
+    // 基本工資文字帶年度與金額（不能用 data-i18n，會被原樣蓋成 {year}）；明年數字已公告就一併顯示
+    const mw = _minWage();
+    const nextMw = window.laborYearConfig(mw.year + 1);
+    const _setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    _setText('salary-min-wage-warn-text', t('LABOR_BELOW_MIN_WAGE', { year: mw.year, wage: mw.minMonthly.toLocaleString() }));
+    _setText('salary-min-hourly-warn-text', t('LABOR_BELOW_MIN_HOURLY', { year: mw.year, wage: mw.minHourly }));
+    _setText('salary-hourly-min-hint', [mw, nextMw]
+        .filter((c, i) => i === 0 || c.year !== mw.year)
+        .map((c) => t('LABOR_HOURLY_MIN_HINT', { year: c.year, wage: c.minHourly })).join(' ／ '));
+    const hourlyWarn = document.getElementById('salary-min-hourly-warn');
+    if (hourlyWarn) {
+        const hv = Number(hourlyInput?.value) || 0;
+        hourlyWarn.style.display = (!isMonthly && hv > 0 && hv < mw.minHourly) ? 'block' : 'none';
     }
 
     // 自動推算等級：只負責填預設值，select 永遠保持可手動覆寫。
@@ -2411,16 +2425,14 @@ function _refreshSalaryPreview() {
     if (isMonthly && autoChk?.checked && monthlyVal > 0 && typeof window.inferGradeFromSalary === 'function') {
         const inferred = window.inferGradeFromSalary(monthlyVal);
         if (inferred && gradeSel) {
-            gradeSel.value = String(inferred.grade);
+            gradeSel.value = String(inferred.salary);
         }
     }
     if (gradeSel) gradeSel.disabled = false;
 
     // 扣繳預覽：自訂投保薪資 > 0 時優先使用，否則用分級表
-    const gradeVal = Number(gradeSel?.value) || 0;
-    const gradeObj = (window.LABOR_INSURANCE_GRADES || []).find((g) => g.grade === gradeVal);
     const customInsured = Math.max(0, Number(document.getElementById('salary-insured-custom-input')?.value) || 0);
-    const insuredSalary = customInsured > 0 ? customInsured : (gradeObj ? gradeObj.salary : 0);
+    const insuredSalary = customInsured > 0 ? customInsured : (Number(gradeSel?.value) || 0);
     const pensionRate = pensionOn?.checked ? (Number(pensionRateInput?.value) || 0) : 0;
 
     const housingDed = Math.max(0, Number(document.getElementById('salary-housing-input')?.value) || 0);
@@ -2479,7 +2491,8 @@ function _fillSalaryProfileForm(employee) {
     if (hourlyEl) hourlyEl.value = employee.hourlyRate || '';
 
     const gradeSel = document.getElementById('salary-grade-select');
-    if (gradeSel) gradeSel.value = employee.laborInsuranceGrade != null ? String(employee.laborInsuranceGrade) : '';
+    // 存的是等級代碼 → 換成今年的投保金額來選（選單 value 是金額）
+    if (gradeSel) gradeSel.value = employee.laborInsuranceGrade != null ? String(window.insuredSalaryForGrade(employee.laborInsuranceGrade)) : '';
 
     const autoChk = document.getElementById('salary-grade-auto');
     if (autoChk) autoChk.checked = false; // 預設不自動
@@ -2521,8 +2534,14 @@ async function handleSalaryProfileSubmit(e) {
     }
     const isMonthly = document.getElementById('salary-type-monthly')?.checked;
     const monthly = Number(document.getElementById('salary-monthly-input')?.value) || 0;
-    if (isMonthly && monthly > 0 && monthly < MIN_MONTHLY_WAGE_2026) {
-        showNotification(t('LABOR_BELOW_MIN_WAGE'), 'error');
+    const hourlyVal = Number(document.getElementById('salary-hourly-input')?.value) || 0;
+    const mw = _minWage();
+    if (isMonthly && monthly > 0 && monthly < mw.minMonthly) {
+        showNotification(t('LABOR_BELOW_MIN_WAGE', { year: mw.year, wage: mw.minMonthly.toLocaleString() }), 'error');
+        return false;
+    }
+    if (!isMonthly && hourlyVal > 0 && hourlyVal < mw.minHourly) {
+        showNotification(t('LABOR_BELOW_MIN_HOURLY', { year: mw.year, wage: mw.minHourly }), 'error');
         return false;
     }
 
@@ -2539,7 +2558,7 @@ async function handleSalaryProfileSubmit(e) {
         nationality,
         salaryType: isMonthly ? 'monthly' : 'hourly',
         monthlySalary: monthly,
-        hourlyRate: Number(document.getElementById('salary-hourly-input')?.value) || 0,
+        hourlyRate: hourlyVal,
         hasLaborPension,
         laborPensionRate: hasLaborPension
             ? Number(document.getElementById('salary-pension-rate')?.value) || 0
@@ -2548,8 +2567,15 @@ async function handleSalaryProfileSubmit(e) {
         incomeTaxRate: Math.max(0, Math.min(30, Number(document.getElementById('salary-tax-rate-input')?.value) || 0)),
         customInsuredSalary: Math.max(0, Number(document.getElementById('salary-insured-custom-input')?.value) || 0),
     };
-    const gradeVal = Number(document.getElementById('salary-grade-select')?.value);
-    if (gradeVal >= 1 && gradeVal <= 23) payload.laborInsuranceGrade = gradeVal;
+    // 選單 value 是投保金額 → 換回等級代碼。金額沒變就沿用原代碼：
+    // 否則一月重存一次，29,500 的人會被改成 30,300 的代碼，補匯出十二月薪資就多扣。
+    const insuredPick = Number(document.getElementById('salary-grade-select')?.value) || 0;
+    if (insuredPick > 0) {
+        const oldCode = currentManagingEmployee?.laborInsuranceGrade;
+        payload.laborInsuranceGrade = (oldCode != null && window.insuredSalaryForGrade(oldCode) === insuredPick)
+            ? Number(oldCode)
+            : window.gradeCodeForSalary(insuredPick);
+    }
 
     const submitBtn = document.getElementById('salary-submit-btn');
     if (submitBtn) {
@@ -3387,14 +3413,14 @@ async function handleDetailedPayrollExport(userId, year, month) {
     const grossTotal = Math.round(basePay + regularBasePay + regularCompPay + publicBasePay + otTotal);
 
     // 扣繳：customInsuredSalary > 0 時覆寫分級表，用於歷史級距如 29500
-    const grade = (window.LABOR_INSURANCE_GRADES || []).find((g) => g.grade === Number(employee.laborInsuranceGrade));
+    // 分級表與費率依「薪資所屬年度」選（一月匯出十二月薪資仍用去年的數字）
     const customInsured = Number(employee.customInsuredSalary || 0);
-    const insuredSalary = customInsured > 0 ? customInsured : (grade ? grade.salary : 0);
+    const insuredSalary = customInsured > 0 ? customInsured : window.insuredSalaryForGrade(employee.laborInsuranceGrade, year);
     const pensionRate = employee.hasLaborPension !== false ? Number(employee.laborPensionRate || 0) : 0;
-    // 國籍：外籍員工勞保費率 11.5%（無就保），本國 12.5%（含就保 1%）
+    // 國籍：外籍員工不適用就業保險，勞保自付率較低
     const empNationality = employee.nationality === 'foreign' ? 'foreign' : 'taiwanese';
     const ded = (insuredSalary > 0 && typeof window.calcEmployeeDeductions === 'function')
-        ? window.calcEmployeeDeductions(insuredSalary, pensionRate, { nationality: empNationality })
+        ? window.calcEmployeeDeductions(insuredSalary, pensionRate, { nationality: empNationality, year })
         : { labor: 0, health: 0, pension: 0, total: 0 };
 
     // 住宿費（每月固定扣款，外籍員工常用）
@@ -3729,9 +3755,7 @@ async function handleDetailedPayrollExport(userId, year, month) {
     // 倍率/費率一律由 LABOR_CONSTANTS 代入，避免說明文字與實際計算漂移
     const _pct = (v) => `${Math.round(v * 100000) / 1000}%`;
     const _ins = LABOR.INSURANCE;
-    const _rates = (typeof EMPLOYEE_CONTRIBUTION_RATES !== 'undefined')
-        ? EMPLOYEE_CONTRIBUTION_RATES
-        : window.EMPLOYEE_CONTRIBUTION_RATES;
+    const _yc = window.laborYearConfig(year);
     const rulesRows = [
         ['【勞基法工時計算規則】'],
         [],
@@ -3781,14 +3805,14 @@ async function handleDetailedPayrollExport(userId, year, month) {
         ['公式', `勞基法施行細則第 31 條：時薪 = 月薪 ÷ ${LABOR.MONTHLY_DAYS} ÷ ${LABOR.STANDARD_HOURS}`
                  + ` = 月薪 ÷ ${LABOR.HOURLY_DIVISOR}`],
         [],
-        ['員工自付費率（2026 年起）'],
-        ['勞保（本國）', `投保薪資 × ${_pct(_ins.LABOR_TOTAL_TAIWANESE)}（普通 ${_pct(_ins.LABOR_TOTAL_FOREIGN)}`
-                        + ` + 就保 ${_pct(_ins.LABOR_TOTAL_TAIWANESE - _ins.LABOR_TOTAL_FOREIGN)}）`
-                        + `× 員工 ${_pct(_ins.LABOR_EMPLOYEE_SHARE)} = ${_pct(_rates.laborInsuranceTaiwanese)}`],
-        ['勞保（外籍）', `投保薪資 × ${_pct(_ins.LABOR_TOTAL_FOREIGN)}（無就保）`
-                        + `× 員工 ${_pct(_ins.LABOR_EMPLOYEE_SHARE)} = ${_pct(_rates.laborInsuranceForeign)}`],
+        [`員工自付費率（${_yc.year} 年）`],
+        ['勞保（本國）', `投保薪資 × ${_pct(_yc.laborOrdinary + _ins.EMPLOYMENT_TOTAL)}（普通 ${_pct(_yc.laborOrdinary)}`
+                        + ` + 就保 ${_pct(_ins.EMPLOYMENT_TOTAL)}）`
+                        + `× 員工 ${_pct(_ins.LABOR_EMPLOYEE_SHARE)} = ${_pct(_yc.laborEmployeeTw)}`],
+        ['勞保（外籍）', `投保薪資 × ${_pct(_yc.laborOrdinary)}（無就保）`
+                        + `× 員工 ${_pct(_ins.LABOR_EMPLOYEE_SHARE)} = ${_pct(_yc.laborEmployeeForeign)}`],
         ['健保',         `投保薪資 × ${_pct(_ins.HEALTH_TOTAL)} × 員工 ${_pct(_ins.HEALTH_EMPLOYEE_SHARE)}`
-                        + ` = ${_pct(_rates.healthInsurance)}（不分國籍）`],
+                        + ` = ${_pct(_ins.HEALTH_TOTAL * _ins.HEALTH_EMPLOYEE_SHARE)}（不分國籍）`],
         ['自提勞退',     '投保薪資 × 員工自選提繳率 0~6%（外籍移工通常無）'],
     ];
 
@@ -3917,22 +3941,16 @@ async function handleDetailedPayrollExport(userId, year, month) {
         setF(`H${deductTitleRow}`, `C${applyTotalRow}+H${applyTotalRow}`);
 
         // 各扣款行：勞保 / 健保 / (自提) / (住宿) / (所得稅)
-        // 2026/01/01 起費率（與 js/labor-hours.js EMPLOYEE_CONTRIBUTION_RATES 同步）：
-        //   勞保 本國 11.5%+1% × 員工 20% = 2.5%
-        //        外籍 11.5%      × 員工 20% = 2.3%（無就保）
-        //   健保 5.17% × 員工 30% = 1.551%（不分國籍）
+        // 費率取自 js/labor-hours.js 的 laborYearConfig(薪資年度)；健保 5.17% × 員工 30%（不分國籍）
         //
         // ⚠️ 全部用 ROUND(...,0) 包起來：政府規定保費四捨五入到「元」（整數），
         //    沒 ROUND 會在 29,500 級顯示 678.5 等小數，與官方分擔金額表不符。
         let curRow = deductTitleRow + 1;
         // 員工自付率取自 labor-hours.js（0.023 / 0.025 字面值，見該檔註解說明
         // 為何不寫成 0.115 × 0.20 —— 浮點乘積差一個 ulp，Math.round 會差 1 元）
-        const _RATES = (typeof EMPLOYEE_CONTRIBUTION_RATES !== 'undefined')
-            ? EMPLOYEE_CONTRIBUTION_RATES
-            : window.EMPLOYEE_CONTRIBUTION_RATES;
         const laborRateExcel = empNationality === 'foreign'
-            ? _RATES.laborInsuranceForeign
-            : _RATES.laborInsuranceTaiwanese;
+            ? _yc.laborEmployeeForeign
+            : _yc.laborEmployeeTw;
         setF(`D${curRow}`, `-ROUND(${insuredSalary}*${laborRateExcel},0)`); curRow++;
         setF(`D${curRow}`,
             `-ROUND(${insuredSalary}*${LABOR.INSURANCE.HEALTH_TOTAL}*${LABOR.INSURANCE.HEALTH_EMPLOYEE_SHARE},0)`);
@@ -4998,13 +5016,12 @@ async function renderEmployeeKpi(userId, date) {
     // 應發 = 等價時數 × 時薪
     const gross = Math.round(Number(sum.equivalentHours || 0) * hourly);
     // 自付扣繳：依勞保等級
-    const grade = (window.LABOR_INSURANCE_GRADES || [])
-        .find((g) => g.grade === Number(emp.laborInsuranceGrade));
-    const insuredSalary = grade ? grade.salary : 0;
+    const kpiYear = date.getFullYear();
+    const insuredSalary = window.insuredSalaryForGrade(emp.laborInsuranceGrade, kpiYear);
     const pensionRate = emp.hasLaborPension ? Number(emp.laborPensionRate || 0) : 0;
     const empNationality2 = emp.nationality === 'foreign' ? 'foreign' : 'taiwanese';
     const ded = (insuredSalary > 0 && typeof window.calcEmployeeDeductions === 'function')
-        ? window.calcEmployeeDeductions(insuredSalary, pensionRate, { nationality: empNationality2 })
+        ? window.calcEmployeeDeductions(insuredSalary, pensionRate, { nationality: empNationality2, year: kpiYear })
         : { labor: 0, health: 0, pension: 0, total: 0 };
     const net = gross - ded.total;
 
