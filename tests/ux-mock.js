@@ -15,6 +15,7 @@
  *      await uxMock.login('employee');                 // 陳小明（本國、月薪）
  *      await uxMock.login('admin');                    // 管理員（會再跑 loadAdminDashboard）
  *      await uxMock.login('employee', { lang: 'vi' }); // 順便切語言（zh-TW / en-US / ja / vi / id）
+ *      // 注意：不要用畫面上的語言選單切語言（會整頁重載、假後端消失）；重新整理前先 localStorage.removeItem('sessionToken')
  *      await uxMock.login('foreign');                  // 越南籍長名字員工
  *      await uxMock.login('hourly');                   // 時薪制員工
  *      await uxMock.login('inactive');                 // 已離職帳號 → 應看到 ERR_ACCOUNT_INACTIVE
@@ -1473,8 +1474,11 @@
     var ok = ['zh-TW', 'en-US', 'ja', 'vi', 'id'];
     if (ok.indexOf(lang) < 0) throw new Error('[uxMock] lang 只接受：' + ok.join(' / '));
     var sel = document.getElementById('language-switcher') || document.getElementById('login-language-switcher');
-    if (sel) { sel.value = lang; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+    // 不可觸發 change：前端切語言會整頁重載，假後端消失但假 token 還在 → 會拿假 token 去問正式後端
+    if (sel) sel.value = lang;
+    try { localStorage.setItem('lang', lang); } catch (e) { /* ignore */ }
     if (typeof loadTranslations === 'function') await loadTranslations(lang);
+    if (typeof renderTranslations === 'function') renderTranslations();
     return lang;
   }
   async function login(role, opts) {
