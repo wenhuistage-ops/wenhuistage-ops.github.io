@@ -80,10 +80,11 @@ describe('補卡日期範圍（U-H1）', () => {
         expect(notices[0]).toContain('"to":"2026-09-01"');
     });
 
-    it('今天最後一刻可以補，明天不行', () => {
-        expect(mod.validateAdjustTime('2026-09-01T23:59', firstOfMonth)).toBe(true);
+    it('上限是「現在」：剛剛的時間可以補，今天稍晚與明天都不行（A3）', () => {
+        expect(mod.validateAdjustTime('2026-09-01T10:00', firstOfMonth)).toBe(true);
+        expect(mod.validateAdjustTime('2026-09-01T10:01', firstOfMonth)).toBe(false);
+        expect(notices[notices.length - 1]).toContain('ERR_PUNCH_TIME_FUTURE');
         expect(mod.validateAdjustTime('2026-09-02T00:00', firstOfMonth)).toBe(false);
-        expect(notices[notices.length - 1]).toContain('ERR_AFTER_TODAY');
     });
 
     it('空字串／亂填的日期不會被當成 1970 年而丟出範圍錯誤', () => {
@@ -301,7 +302,7 @@ describe('當日補卡預設值', () => {
     const src = readSrc('js/punch/make-up.js');
     const body = [
         extractFn(src, '_toLocalInputValue'),
-        extractFn(src, '_localDateKey'),
+        extractFn(src, '_makeupLocalDateKey'),
         extractFn(src, '_defaultMakeupTime'),
         extractFn(src, 'getTodayMakeupMode'),
     ].join('\n');

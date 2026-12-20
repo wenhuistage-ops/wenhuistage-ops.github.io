@@ -13,6 +13,8 @@
  *   B-L9  isValidDocId doc id 字元白名單
  *   B-L11 normalizeLeaveKind / leaveGroupOf 假別白名單（多語相容）
  *   B-L16 parseMonth 月份解析收緊
+ *   2026-12-20 UX 修正清單 C1～C10（檔尾）：同日重複請假、補卡時間、休息時段重疊、
+ *     日狀態推導、跨日班虛擬卡、取消待審假單、通知對象與 await、transaction
  */
 
 const fs = require('fs');
@@ -637,5 +639,402 @@ describe('補卡原因（MAKEUP_REASONS / formatMakeupNote）', () => {
       expect(s).toMatch(/formatMakeupNote\(/);
       expect(s).toMatch(/reason: makeupReasonLabel\(reasonCode\)/);
     }
+  });
+});
+
+// =====================================================================
+// 2026-12-20 UX 修正清單 C 組（docs/體檢/2026-12-20-UX測試與修正清單.md）
+// =====================================================================
+const SRC_DIR = path.join(__dirname, '../firebase-functions/functions/src');
+const readSrc = (f) => fs.readFileSync(path.join(SRC_DIR, f), 'utf8');
+
+/** 台北時間 → Date（測試資料用） */
+const tpe = (ymd, hm = '00:00') => new Date(`${ymd}T${hm}:00+08:00`);
+
+// ------------------------------------------------ C1 同日重複請假
+describe('C1 hasActiveLeave（同一天不可重複請假）', () => {
+  const hasActiveLeave = new Function(
+    `${grab(HELPERS_SRC, 'function hasActiveLeave(dayRecords)')}; return hasActiveLeave;`
+  )();
+  const leave = (audit, type = '請假') => ({ adjustmentType: '系統請假記錄', type, audit });
+
+  it('已有待審或已核准的假單 → 擋', () => {
+    expect(hasActiveLeave([leave('?')])).toBe(true);
+    expect(hasActiveLeave([leave('v', '休假')])).toBe(true);
+  });
+
+  it('只有被退回的假單 → 可以重送', () => {
+    expect(hasActiveLeave([leave('x')])).toBe(false);
+  });
+
+  it('當天只有打卡 / 補卡 → 不擋；沒資料也不擋', () => {
+    expect(hasActiveLeave([
+      { type: '上班', adjustmentType: '', audit: '' },
+      { type: '下班', adjustmentType: '補打卡', audit: '?' },
+    ])).toBe(false);
+    expect(hasActiveLeave([])).toBe(false);
+    expect(hasActiveLeave(undefined)).toBe(false);
+  });
+
+  it('submitLeave 在 transaction 內檢查並回 ERR_LEAVE_DUPLICATE', () => {
+    const s = readSrc('submitLeave.js');
+    expect(s).toMatch(/runTransaction/);
+    expect(s).toMatch(/hasActiveLeave\(/);
+    expect(s).toMatch(/ERR_LEAVE_DUPLICATE/);
+  });
+});
+
+// ------------------------------------------------ C2 補卡時間
+describe('C2 checkMakeupTime（補卡不可是未來、員工不可早於 45 天）', () => {
+  const { checkMakeupTime, MAKEUP_MAX_BACKDAYS } = new Function(
+    `${grabLine(HELPERS_SRC, 'const MAKEUP_MAX_BACKDAYS')}
+     ${grabLine(HELPERS_SRC, 'const MAKEUP_FUTURE_TOLERANCE_MS')}
+     ${grab(HELPERS_SRC, 'function checkMakeupTime(d, opts = {})')};
+     return { checkMakeupTime, MAKEUP_MAX_BACKDAYS };`
+  )();
+  const now = tpe('2026-12-20', '10:00').getTime();
+  const MIN = 60 * 1000;
+
+  it('現在、過去 → 可以；晚 5 分鐘內（時鐘誤差）→ 可以', () => {
+    expect(checkMakeupTime(new Date(now), { now })).toBeNull();
+    expect(checkMakeupTime(tpe('2026-12-19', '23:30'), { now })).toBeNull();
+    expect(checkMakeupTime(new Date(now + 4 * MIN), { now })).toBeNull();
+  });
+
+  it('晚於現在超過 5 分鐘 → ERR_PUNCH_TIME_FUTURE（員工、管理員都擋）', () => {
+    expect(checkMakeupTime(new Date(now + 6 * MIN), { now })).toEqual({ code: 'ERR_PUNCH_TIME_FUTURE' });
+    expect(checkMakeupTime(tpe('2026-12-20', '18:00'), { now, isAdmin: true }))
+      .toEqual({ code: 'ERR_PUNCH_TIME_FUTURE' });
+  });
+
+  it('員工：台北今天往前 45 天的 00:00 可以，再早一分鐘就擋，並帶出可補區間', () => {
+    expect(checkMakeupTime(tpe('2026-11-05', '00:00'), { now })).toBeNull();
+    expect(checkMakeupTime(tpe('2026-11-04', '23:59'), { now })).toEqual({
+      code: 'ERR_MAKEUP_OUT_OF_WINDOW',
+      params: { days: 45, from: '2026-11-05', to: '2026-12-20' },
+    });
+  });
+
+  it('管理員代補不受 45 天限制', () => {
+    expect(checkMakeupTime(tpe('2026-06-01', '09:00'), { now, isAdmin: true })).toBeNull();
+  });
+
+  it('台北凌晨（UTC 還在前一天）也以台北日期算 45 天', () => {
+    const early = tpe('2026-12-20', '00:30').getTime(); // UTC 12/19 16:30
+    expect(checkMakeupTime(tpe('2026-11-05', '00:00'), { now: early })).toBeNull();
+    expect(checkMakeupTime(tpe('2026-11-04', '23:59'), { now: early })).not.toBeNull();
+  });
+
+  it('不是合法日期 → ERR_INVALID_DATETIME', () => {
+    expect(checkMakeupTime(new Date('x'), { now })).toEqual({ code: 'ERR_INVALID_DATETIME' });
+  });
+
+  it('回溯天數與前端 js/punch/make-up.js 一致', () => {
+    const frontend = fs.readFileSync(path.join(__dirname, '../js/punch/make-up.js'), 'utf8');
+    const m = frontend.match(/const MAKEUP_MAX_BACKDAYS = (\d+)/);
+    expect(Number(m[1])).toBe(MAKEUP_MAX_BACKDAYS);
+  });
+
+  it('三個補卡端點都有套用；請假與虛擬卡不套用', () => {
+    expect(readSrc('adjustPunch.js')).toMatch(/checkMakeupTime\(punchDate\)/);
+    expect(readSrc('updateAdjustRequest.js')).toMatch(/checkMakeupTime\(newDate\)/);
+    expect(readSrc('adjustPunchAsAdmin.js')).toMatch(/checkMakeupTime\(punchDate, \{ isAdmin: true \}\)/);
+    expect(readSrc('submitLeave.js')).not.toMatch(/checkMakeupTime/);
+    expect(readSrc('dailyVirtualPunch.js')).not.toMatch(/checkMakeupTime/);
+  });
+});
+
+// ------------------------------------------------ C3 休息時段重疊
+describe('C3 findBreakOverlap（休息時段不可重疊）', () => {
+  const findBreakOverlap = new Function(
+    `${grab(HELPERS_SRC, 'function findBreakOverlap(breaks)')}; return findBreakOverlap;`
+  )();
+
+  it('重疊 → 回傳是哪兩段（不管輸入順序）', () => {
+    expect(findBreakOverlap([
+      { name: '晚餐', start: '18:00', end: '18:30' },
+      { name: '下午茶', start: '12:30', end: '13:30' },
+      { name: '午餐', start: '12:00', end: '13:00' },
+    ])).toEqual({ a: '午餐', b: '下午茶' });
+  });
+
+  it('頭尾相接不算重疊；單一時段、空陣列 → null', () => {
+    expect(findBreakOverlap([
+      { name: '午餐', start: '12:00', end: '13:00' },
+      { name: '午休', start: '13:00', end: '13:30' },
+    ])).toBeNull();
+    expect(findBreakOverlap([{ name: '午餐', start: '12:00', end: '13:00' }])).toBeNull();
+    expect(findBreakOverlap([])).toBeNull();
+  });
+
+  it('完全相同的兩段也算重疊', () => {
+    expect(findBreakOverlap([
+      { name: 'A', start: '12:00', end: '13:00' },
+      { name: 'B', start: '12:00', end: '13:00' },
+    ])).toEqual({ a: 'A', b: 'B' });
+  });
+
+  it('setBreakTimes 回 ERR_BREAK_OVERLAP 並帶 params', () => {
+    expect(readSrc('setBreakTimes.js')).toMatch(/code: "ERR_BREAK_OVERLAP", params: overlap/);
+  });
+});
+
+// ------------------------------------------------ C4 日狀態推導
+const daySrc = [
+  grabLine(ATTENDANCE_SRC, 'const TAIPEI_OFFSET_MS'),
+  grab(ATTENDANCE_SRC, 'function toTaipei(date)'),
+  grab(ATTENDANCE_SRC, 'function parseMonth(monthStr)'),
+  grab(ATTENDANCE_SRC, 'function _hhmmToMin(s)'),
+  grab(ATTENDANCE_SRC, 'function _dedupeAdjacentSameType(records)'),
+  grab(ATTENDANCE_SRC, 'function _deriveDayReason(dayRecords)'),
+  grab(ATTENDANCE_SRC, 'function summarizeByDay(records)'),
+  grab(ATTENDANCE_SRC, 'function detectAbnormal(records, month)'),
+].join('\n');
+const { summarizeByDay, detectAbnormal } = new Function(
+  `${daySrc}; return { summarizeByDay, detectAbnormal };`
+)();
+
+describe('C4 summarizeByDay / detectAbnormal（退回後重送、補卡只補一邊）', () => {
+  const DAY = '2026-12-10';
+  let seq = 0;
+  const rec = (hm, type, extra = {}) => ({
+    id: `r${++seq}`, date: tpe(DAY, hm), type, audit: '', adjustmentType: '', ...extra,
+  });
+  const leave = (audit, type = '請假') =>
+    rec('08:00', type, { adjustmentType: '系統請假記錄', audit, locationName: '病假' });
+  const fix = (hm, type, audit) => rec(hm, type, { adjustmentType: '補打卡', audit });
+  // 退回後重送的假單時間、類型都相同，summarizeByDay 會印 [dup-record] 警告（既有行為），測試中靜音
+  let warnSpy;
+  beforeAll(() => { warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {}); });
+  afterAll(() => warnSpy.mockRestore());
+
+  const day = (records) => summarizeByDay(records).find((d) => d.date === DAY);
+  const abnormal = (records) => detectAbnormal(records, '2026-12').find((d) => d.date === DAY);
+
+  it('請假被退回後重送並核准 → 請假已核准、不在異常清單（兩種資料順序都一樣）', () => {
+    for (const records of [[leave('x'), leave('v')], [leave('v'), leave('x')]]) {
+      expect(day(records).reason).toBe('STATUS_LEAVE_APPROVED');
+      expect(abnormal(records)).toBeUndefined();
+    }
+  });
+
+  it('同上且當日還有打卡 → 仍是請假已核准、工時 0（已核准請假日不計工時）', () => {
+    const d = day([leave('x'), leave('v'), rec('09:00', '上班'), rec('18:00', '下班')]);
+    expect(d.reason).toBe('STATUS_LEAVE_APPROVED');
+    expect(d.hours).toBe(0);
+  });
+
+  it('請假被退回、沒有重送 → 照打卡狀況判斷（不會卡在請假）', () => {
+    expect(day([leave('x')]).reason).toBe('STATUS_BOTH_MISSING');
+    const d = day([leave('x'), rec('09:00', '上班'), rec('18:00', '下班')]);
+    expect(d.reason).toBe('STATUS_PUNCH_NORMAL');
+    expect(d.hours).toBe(9);
+  });
+
+  it('只補上班卡且核准、沒有下班卡 → 仍報缺下班卡、列入異常', () => {
+    const records = [fix('09:00', '上班', 'v')];
+    expect(day(records).reason).toBe('STATUS_PUNCH_OUT_MISSING');
+    expect(day(records).hours).toBe(0);
+    expect(abnormal(records).reason).toBe('STATUS_PUNCH_OUT_MISSING');
+  });
+
+  it('上班補卡已核准＋下班補卡待審 → 審核中，待審那張不計工時', () => {
+    const d = day([fix('09:00', '上班', 'v'), fix('18:00', '下班', '?')]);
+    expect(d.reason).toBe('STATUS_REPAIR_PENDING');
+    expect(d.hours).toBe(0);
+  });
+
+  it('補卡被退回後重送待審 → 審核中（兩種資料順序都一樣）', () => {
+    const live = rec('09:00', '上班');
+    for (const records of [
+      [live, fix('18:00', '下班', 'x'), fix('18:05', '下班', '?')],
+      [live, fix('18:05', '下班', '?'), fix('18:00', '下班', 'x')],
+    ]) {
+      expect(day(records).reason).toBe('STATUS_REPAIR_PENDING');
+    }
+  });
+
+  it('補卡被退回、沒有重送 → 照樣算缺卡', () => {
+    expect(day([rec('09:00', '上班'), fix('18:00', '下班', 'x')]).reason)
+      .toBe('STATUS_PUNCH_OUT_MISSING');
+  });
+
+  it('上下班都齊且含已核准補卡 → 補卡通過、工時照算、不在異常清單', () => {
+    const records = [rec('09:00', '上班'), fix('18:00', '下班', 'v')];
+    expect(day(records).reason).toBe('STATUS_REPAIR_APPROVED');
+    expect(day(records).hours).toBe(9);
+    expect(abnormal(records)).toBeUndefined();
+  });
+
+  it('一般情況不變：正常、缺上班、缺下班、休假待審', () => {
+    expect(day([rec('09:00', '上班'), rec('18:00', '下班')]).reason).toBe('STATUS_PUNCH_NORMAL');
+    expect(day([rec('18:00', '下班')]).reason).toBe('STATUS_PUNCH_IN_MISSING');
+    expect(day([rec('09:00', '上班')]).reason).toBe('STATUS_PUNCH_OUT_MISSING');
+    expect(day([leave('?')]).reason).toBe('STATUS_LEAVE_PENDING');
+  });
+
+  it('notifyAbnormalPunch 的缺卡計算用同一個 reason：審核中不算、只補一邊照算', () => {
+    const records = [
+      // 12/10：補卡被退回後重送待審 → 不算
+      rec('09:00', '上班'), fix('18:00', '下班', 'x'), fix('18:05', '下班', '?'),
+      // 12/11：只補上班卡且核准、沒有下班卡 → 算
+      { id: 'n1', date: tpe('2026-12-11', '09:00'), type: '上班', adjustmentType: '補打卡', audit: 'v' },
+    ];
+    expect(missingPunchDays(summarizeByDay(records), '2026-12-31')).toEqual(['2026-12-11']);
+  });
+});
+
+// ------------------------------------------------ C5 跨日班虛擬卡
+describe('C5 isOvernightShift（虛擬卡只看有效卡）', () => {
+  const VIRTUAL_SRC = readSrc('dailyVirtualPunch.js');
+  const isOvernightShift = new Function(
+    `${grab(VIRTUAL_SRC, 'function isCountablePunch(rec)')}
+     ${grab(VIRTUAL_SRC, 'function isOvernightShift(dayBeforeRecs, yesterdayRecs)')};
+     return isOvernightShift;`
+  )();
+  const p = (ymd, hm, type, extra = {}) => ({ _ts: tpe(ymd, hm), type, audit: '', adjustmentType: '', ...extra });
+  const fix = (ymd, hm, type, audit) => p(ymd, hm, type, { adjustmentType: '補打卡', audit });
+  const inBefore = p('2026-12-18', '22:00', '上班');
+
+  it('前天上班、昨天凌晨即時下班卡 → 是跨日班', () => {
+    expect(isOvernightShift([inBefore], [p('2026-12-19', '06:00', '下班')])).toBe(true);
+  });
+
+  it('昨天凌晨的下班卡是「已退回」或「待審」的補卡 → 不補虛擬卡', () => {
+    expect(isOvernightShift([inBefore], [fix('2026-12-19', '06:00', '下班', 'x')])).toBe(false);
+    expect(isOvernightShift([inBefore], [fix('2026-12-19', '06:00', '下班', '?')])).toBe(false);
+  });
+
+  it('昨天凌晨的下班卡是「已核准」的補卡 → 是跨日班', () => {
+    expect(isOvernightShift([inBefore], [fix('2026-12-19', '06:00', '下班', 'v')])).toBe(true);
+  });
+
+  it('被退回的補卡不會蓋掉後面真正的卡', () => {
+    // 昨天：00:30 被退回的上班補卡 + 06:00 即時下班 → 第一張有效卡是下班
+    expect(isOvernightShift(
+      [inBefore],
+      [fix('2026-12-19', '00:30', '上班', 'x'), p('2026-12-19', '06:00', '下班')]
+    )).toBe(true);
+    // 前天：22:00 上班之後有一張被退回的下班補卡 → 最後一張有效卡仍是上班
+    expect(isOvernightShift(
+      [inBefore, fix('2026-12-18', '23:00', '下班', 'x')],
+      [p('2026-12-19', '06:00', '下班')]
+    )).toBe(true);
+  });
+
+  it('假單不算打卡；已補過虛擬卡（再跑一次）不重複補', () => {
+    const leave = p('2026-12-19', '08:00', '請假', { adjustmentType: '系統請假記錄', audit: 'v' });
+    expect(isOvernightShift([inBefore], [leave])).toBe(false);
+    const vOut = p('2026-12-18', '23:59', '下班', { adjustmentType: '系統虛擬卡', audit: 'v' });
+    const vIn = p('2026-12-19', '00:00', '上班', { adjustmentType: '系統虛擬卡', audit: 'v' });
+    expect(isOvernightShift([inBefore, vOut], [vIn, p('2026-12-19', '06:00', '下班')])).toBe(false);
+  });
+
+  it('前天正常下班 → 不是跨日班', () => {
+    expect(isOvernightShift(
+      [p('2026-12-18', '09:00', '上班'), p('2026-12-18', '18:00', '下班')],
+      [p('2026-12-19', '09:00', '上班')]
+    )).toBe(false);
+  });
+});
+
+// ------------------------------------------------ C6 / C9 員工取消自己的申請
+describe('C6 ownPendingRequestError（可取消自己待審的假單）', () => {
+  const ownPendingRequestError = new Function(
+    `${grab(HELPERS_SRC, 'function ownPendingRequestError(data, userId, opts = {})')};
+     return ownPendingRequestError;`
+  )();
+  const leave = (audit, userId = 'U1') => ({ userId, audit, adjustmentType: '系統請假記錄', type: '請假' });
+  const fix = (audit, userId = 'U1') => ({ userId, audit, adjustmentType: '補打卡', type: '上班' });
+  const del = { allowLeave: true };
+
+  it('刪除：自己待審的假單、補卡都可以', () => {
+    expect(ownPendingRequestError(leave('?'), 'U1', del)).toBeNull();
+    expect(ownPendingRequestError(fix('?'), 'U1', del)).toBeNull();
+  });
+
+  it('刪除：已核准、已退回的不行', () => {
+    expect(ownPendingRequestError(leave('v'), 'U1', del)).toBe('ERR_ALREADY_REVIEWED');
+    expect(ownPendingRequestError(leave('x'), 'U1', del)).toBe('ERR_ALREADY_REVIEWED');
+  });
+
+  it('刪除：別人的不行；不存在回 ERR_NOT_FOUND', () => {
+    expect(ownPendingRequestError(leave('?', 'U2'), 'U1', del)).toBe('ERR_NO_PERMISSION');
+    expect(ownPendingRequestError(null, 'U1', del)).toBe('ERR_NOT_FOUND');
+  });
+
+  it('刪除：一般打卡、系統虛擬卡不行', () => {
+    expect(ownPendingRequestError({ userId: 'U1', audit: '?', adjustmentType: '' }, 'U1', del))
+      .toBe('ERR_NOT_ADJUSTMENT');
+    expect(ownPendingRequestError({ userId: 'U1', audit: '?', adjustmentType: '系統虛擬卡' }, 'U1', del))
+      .toBe('ERR_NOT_ADJUSTMENT');
+  });
+
+  it('修改（updateAdjustRequest）仍只收補打卡，假單不能改', () => {
+    expect(ownPendingRequestError(fix('?'), 'U1')).toBeNull();
+    expect(ownPendingRequestError(leave('?'), 'U1')).toBe('ERR_NOT_ADJUSTMENT');
+  });
+
+  it('C9：修改、刪除都在 transaction 內檢查再寫入，之後仍重算月度聚合', () => {
+    const upd = readSrc('updateAdjustRequest.js');
+    const delSrc = readSrc('deleteAdjustRequest.js');
+    expect(upd).toMatch(/runTransaction[\s\S]*ownPendingRequestError\(d, session\.user\.userId\)[\s\S]*tx\.update\(ref/);
+    expect(delSrc).toMatch(/runTransaction[\s\S]*ownPendingRequestError\(d, session\.user\.userId, \{ allowLeave: true \}\)[\s\S]*tx\.delete\(ref\)/);
+    expect(upd).toMatch(/applyEventToMonthly\(/);
+    expect(delSrc).toMatch(/applyEventToMonthly\(/);
+  });
+});
+
+// ------------------------------------------------ C7 / C8 / C10
+describe('C7 isActiveAdmin（停用、離職的管理員不收通知）', () => {
+  const isActiveAdmin = new Function(
+    `${grab(HELPERS_SRC, 'function isActiveAdmin(emp)')}; return isActiveAdmin;`
+  )();
+
+  it('只留啟用中的管理員（狀態空白視為啟用，與 verifySession 同慣例）', () => {
+    expect(isActiveAdmin({ dept: '管理員', status: '啟用' })).toBe(true);
+    expect(isActiveAdmin({ dept: '管理員' })).toBe(true);
+    expect(isActiveAdmin({ dept: '管理員', status: '停用' })).toBe(false);
+    expect(isActiveAdmin({ dept: '管理員', status: '已離職' })).toBe(false);
+    expect(isActiveAdmin({ dept: '管理員', status: '未啟用' })).toBe(false);
+    expect(isActiveAdmin({ dept: '一般員工', status: '啟用' })).toBe(false);
+    expect(isActiveAdmin(undefined)).toBe(false);
+  });
+
+  it('getAdminList 有套用；verifyAdmin 不依賴 getAdminList（權限判斷不受影響）', () => {
+    expect(grab(HELPERS_SRC, 'async function getAdminList()')).toMatch(/isActiveAdmin\(doc\.data\(\)\)/);
+    expect(grab(HELPERS_SRC, 'async function verifyAdmin(sessionToken)')).not.toMatch(/getAdminList/);
+  });
+});
+
+describe('C8 通知要 await、C10 死碼已刪', () => {
+  it('三個端點的 notifyAdmins 都有 await，且包在 try/catch', () => {
+    for (const f of ['adjustPunch.js', 'submitLeave.js', 'adjustPunchAsAdmin.js']) {
+      const s = readSrc(f);
+      const calls = s.match(/^.*notifyAdmins\(/gm).filter((l) => !/^\s*(\/\/|\*)/.test(l));
+      expect(calls.length).toBeGreaterThan(0);
+      calls.forEach((l) => expect(l).toMatch(/await notifyAdmins\(/));
+      expect(s).toMatch(/try \{\s*await notifyAdmins\(/);
+    }
+  });
+
+  it('申請人是管理員時不通知自己', () => {
+    expect(readSrc('submitLeave.js')).toMatch(/excludeUserId: user\.userId/);
+    expect(readSrc('adjustPunch.js')).toMatch(/excludeUserId: user\.userId/);
+  });
+
+  it('consumeOneTimeToken 已移除', () => {
+    expect(HELPERS_SRC).not.toMatch(/consumeOneTimeToken/);
+  });
+});
+
+// ------------------------------------------------ 新錯誤碼五語都有
+describe('C 組新錯誤碼五語齊全', () => {
+  const LANGS = ['zh-TW', 'en-US', 'ja', 'vi', 'id'];
+  const CODES = ['ERR_LEAVE_DUPLICATE', 'ERR_BREAK_OVERLAP', 'ERR_PUNCH_TIME_FUTURE', 'ERR_MAKEUP_OUT_OF_WINDOW'];
+  it.each(LANGS)('%s', (lang) => {
+    const dict = JSON.parse(fs.readFileSync(path.join(__dirname, `../i18n/${lang}.json`), 'utf8'));
+    CODES.forEach((c) => expect(typeof dict[c]).toBe('string'));
+    expect(dict.ERR_BREAK_OVERLAP).toMatch(/\{a\}[\s\S]*\{b\}/);
   });
 });

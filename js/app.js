@@ -56,6 +56,45 @@ function setupNotificationLiveRegion() {
     observer.observe(el, { attributes: true, attributeFilter: ['class'] });
 }
 
+/**
+ * 登入後的版面調整（ensureLogin 與「重新整理沿用登入狀態」兩條路共用）：
+ *   - A24：長姓名最多顯示兩行（class 在 index.html），完整姓名放 title
+ *   - A25：登入頁內容少，整頁垂直置中；登入後改靠上，切分頁時頁首才不會上下跳
+ *   - A9：登入成功就把「上次為什麼被登出」的提示清掉
+ * @param {string} name 使用者姓名
+ */
+function applyLoggedInLayout(name) {
+    const nameEl = document.getElementById('user-name');
+    if (nameEl) {
+        nameEl.textContent = name;
+        nameEl.title = name;
+    }
+    document.body.classList.remove('items-center');
+    document.body.classList.add('items-start');
+    try { sessionStorage.removeItem('loginNotice'); } catch (_) { /* ignore */ }
+}
+
+/**
+ * 登入頁的狀態文字換成「需要讓使用者知道的事」（只在未登入時呼叫）：
+ *   - A9：剛因為帳號停用／登入過期被導回來 → 顯示原因（firestore-client.js 存在 sessionStorage）
+ *   - A32：帶著 ?action=in|out（LINE 圖文選單的上班／下班）卻還沒登入 → 說明要先登入再按一次
+ * 連 data-i18n 一起換，之後重新套翻譯也不會被蓋回預設文字。
+ */
+function showLoginNotice() {
+    const statusEl = document.getElementById('status');
+    if (!statusEl) return;
+    let key = null;
+    try { key = sessionStorage.getItem('loginNotice'); } catch (_) { /* ignore */ }
+    if (!key) {
+        const action = new URLSearchParams(window.location.search).get('action');
+        if (action === 'in' || action === 'out') key = 'AUTOPUNCH_LOGIN_FIRST';
+    }
+    if (!key || !/^[A-Z][A-Z0-9_]+$/.test(key)) return;
+    statusEl.setAttribute('data-i18n', key);
+    statusEl.textContent = t(key);
+    statusEl.classList.add('login-notice');
+}
+
 // #endregion
 // ===================================
 
@@ -90,7 +129,7 @@ async function ensureLogin() {
                         document.getElementById('tab-admin-btn').style.display = 'block';
                     }
 
-                    document.getElementById("user-name").textContent = res.user.name;
+                    applyLoggedInLayout(res.user.name);
                     // F-L10：原本 fallback 寫 `res.user.picture || res.user.rate`。rate 是不存在的欄位，
                     // 只是「剛好 undefined」才沒出事；日後後端補上 rate（時薪）就會把數字塞進 <img src>，
                     // 變成對自家網域的無效請求。改用本地預設頭像常數。
@@ -116,7 +155,9 @@ async function ensureLogin() {
                 } else {
                     const errorMsg = t(res.code || "UNKNOWN_ERROR");
                     showNotification(`❌ ${errorMsg}`, "error");
-                    document.getElementById("status").textContent = t("PLEASE_RELOGIN");
+                    // A9：帳號停用要把原因留在畫面上，「請重新登入」只會讓人一直重登
+                    document.getElementById("status").textContent =
+                        res.code === 'ERR_ACCOUNT_INACTIVE' ? errorMsg : t("PLEASE_RELOGIN");
                     document.getElementById('login-btn').style.display = 'block';
                     document.getElementById('user-header').style.display = 'none';
                     document.getElementById('main-app').style.display = 'none';
@@ -135,7 +176,8 @@ async function ensureLogin() {
             document.getElementById('login-btn').style.display = 'block';
             document.getElementById('user-header').style.display = 'none';
             document.getElementById('main-app').style.display = 'none';
-            document.getElementById("status").textContent = t("SUBTITLE_LOGIN");
+            // A27：標題已經是「歡迎使用…」，副標不要再重複同一句，改成一句操作說明
+            document.getElementById("status").textContent = t("LOGIN_INFO");
             resolve(defaultResult);
         }
     });
@@ -270,6 +312,8 @@ function bindEvents() {
     };
 
     logoutBtn.onclick = async () => {
+        // A23：登出鈕緊鄰深色切換鈕，容易誤觸，先確認
+        if (!(await showConfirmDialog(tOr('LOGOUT_CONFIRM', '確定要登出嗎？')))) return;
         logoutBtn.disabled = true;
         // 先請後端撤銷 session（真正登出，token 之後就不能用）；失敗也照樣清本機狀態
         try { await callApifetch({ action: 'logout' }); } catch (_) { /* ignore */ }
@@ -316,7 +360,10 @@ function bindEvents() {
     }
     tabPunchMgmtBtn.addEventListener('click', () => switchAdminSubTab('punch-mgmt-view'));
     tabFormReviewBtn.addEventListener('click', () => switchAdminSubTab('form-review-view'));
-    tabSchedulingBtn.addEventListener('click', () => switchAdminSubTab('scheduling-view'));
+    // 「打卡政策」分頁可能被拿掉（B19），沒有這顆按鈕時不要讓整個事件綁定中斷
+    if (tabSchedulingBtn) {
+        tabSchedulingBtn.addEventListener('click', () => switchAdminSubTab('scheduling-view'));
+    }
 
 
     // 🌟 修正點 (問題1.1)：每次點擊管理員Tab時驗證服務器權限
@@ -326,7 +373,8 @@ function bindEvents() {
         if (isUserAdmin) {
             switchTab('admin-view');
         } else {
-            showNotification(t("ERR_NO_PERMISSION"), "error");
+            // B14：登入過期時顯示「登入已過期」並導回登入，不是「您沒有管理員權限」
+            notifyAdminDenied();
         }
     });
 
@@ -353,7 +401,8 @@ function bindEvents() {
         try {
             const res = await callApifetch({ action: 'setEmployeeStatus', userId, field: 'punchReminder', value });
             if (res && res.ok) {
-                showNotification(t('MSG_EMPLOYEE_STATUS_UPDATED'), 'success');
+                // A22：「員工狀態已更新」是管理員用語，員工自己的開關用自己的文字
+                showNotification(tOr('REMINDER_MSG_UPDATED', '提醒設定已更新'), 'success');
             } else {
                 cb.checked = !value; // rollback
                 showNotification(t(res?.code || 'UNKNOWN_ERROR'), 'error');
@@ -372,23 +421,21 @@ function bindEvents() {
     const _langSelects = ['language-switcher', 'login-language-switcher']
         .map((id) => document.getElementById(id))
         .filter(Boolean);
-    const onLanguageChange = (e) => {
+    // A12：切換語言 = 存語言 → 同步後端（等它完成或失敗）→ 整頁重新載入。
+    // 以前只重套 data-i18n，已經畫出來的清單、月曆、明細都停在舊語言，畫面變成兩種語言混在一起；
+    // 整頁重載最簡單也最不會漏。
+    const onLanguageChange = async (e) => {
         const newLang = e.target.value;
-        _langSelects.forEach((sel) => { if (sel.value !== newLang) sel.value = newLang; });
-        loadTranslations(newLang);
-        // 已登入就立刻同步到後端（LINE 漏打卡提醒用這個語言）；失敗不影響介面
+        _langSelects.forEach((sel) => {
+            if (sel.value !== newLang) sel.value = newLang;
+            sel.disabled = true; // 重載前不讓人連續切換
+        });
+        try { localStorage.setItem('lang', newLang); } catch (_) { /* ignore */ }
+        // 已登入就先同步到後端（LINE 漏打卡提醒用這個語言）；失敗不影響介面
         if (localStorage.getItem('sessionToken')) {
-            callApifetch({ action: 'checkSession', language: newLang }).catch(() => {});
+            try { await callApifetch({ action: 'checkSession', language: newLang }); } catch (_) { /* ignore */ }
         }
-
-        // 重新初始化需要翻譯的 Tab
-        const currentTab = document.querySelector('.active');
-        const currentTabId = currentTab ? currentTab.id : null;
-
-        if (currentTabId === 'location-view' || currentTabId === 'dashboard-view') {
-            initLocationMap(true); // 來自 location.js
-        }
-        // 這裡可以根據需要重新渲染當前視圖，確保所有 i18n 元素被更新
+        window.location.reload();
     };
     _langSelects.forEach((sel) => sel.addEventListener('change', onLanguageChange));
 }
@@ -512,7 +559,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             loginResult = { isLoggedIn: true, isAdmin: isUserAdmin };
 
             // 恢復用戶介面
-            document.getElementById("user-name").textContent = localStorage.getItem("userName") || t("DEFAULT_USER_NAME");
+            applyLoggedInLayout(localStorage.getItem("userName") || t("DEFAULT_USER_NAME"));
             document.getElementById("profile-img").src = localStorage.getItem("userPicture") || "";
             document.getElementById('login-section').style.display = 'none';
             document.getElementById('user-header').style.display = 'flex';
@@ -543,8 +590,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         // LINE 圖文選單深層連結（scripts/line-richmenu/）：
         // #monthly-view 開月曆；#review 管理員開表單審核、員工開「我的申請」看自己的審核進度
         const deepTab = location.hash.slice(1);
-        if (deepTab === 'monthly-view') {
-            switchTab('monthly-view');
+        if (deepTab === 'monthly-view' || deepTab === 'my-requests-view') {
+            // my-requests-view：切換語言整頁重載後（A12）留在原本的分頁
+            switchTab(deepTab);
         } else if (deepTab === 'review') {
             if (loginResult.isAdmin) {
                 switchTab('admin-view');
@@ -569,6 +617,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (loginResult.isAdmin) {
             await loadAdminDashboard(); // 來自 admin.js，載入員工列表和綁定事件
         }
+    } else {
+        showLoginNotice(); // A9 / A32：登入頁要交代「為什麼在這裡／接下來怎麼做」
     }
 });
 // #endregion

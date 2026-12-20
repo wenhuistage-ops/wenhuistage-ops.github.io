@@ -55,11 +55,9 @@ function getMakeupMinDate(now = new Date()) {
     return d;
 }
 
-/** 可補卡的最晚時間：今天 23:59:59（不能補未來） */
+/** 可補卡的最晚時間：現在（A3：不能補還沒發生的時間，今天稍晚的也不行） */
 function getMakeupMaxDate(now = new Date()) {
-    const d = _startOfToday(now);
-    d.setHours(23, 59, 59, 999);
-    return d;
+    return new Date(now.getTime());
 }
 
 /**
@@ -114,16 +112,16 @@ function validateAdjustTime(value, now = new Date()) {
         }), "error");
         return false;
     }
-    // 不允許選今天以後
+    // 不允許晚於現在
     if (selected > maxDate) {
-        showNotification(t("ERR_AFTER_TODAY"), "error");
+        showNotification(tOr("ERR_PUNCH_TIME_FUTURE", "補卡時間不能晚於現在。"), "error");
         return false;
     }
     return true;
 }
 
 /** 本地日期 'YYYY-MM-DD' */
-function _localDateKey(d = new Date()) {
+function _makeupLocalDateKey(d = new Date()) {
     return _toLocalInputValue(d, true);
 }
 
@@ -137,7 +135,7 @@ function _localDateKey(d = new Date()) {
  */
 function _defaultMakeupTime(date, kind, now = new Date()) {
     const preset = kind === 'in' ? '08:00' : '18:00';
-    if (date !== _localDateKey(now)) return preset;
+    if (date !== _makeupLocalDateKey(now)) return preset;
     const p = (n) => String(n).padStart(2, '0');
     const nowHm = `${p(now.getHours())}:${p(now.getMinutes())}`;
     return preset > nowHm ? nowHm : preset;
@@ -180,7 +178,7 @@ const _fullDayInSubmitted = {};
  * @param {HTMLElement} container 目標容器
  * @param {string} date 'YYYY-MM-DD'
  * @param {string} mode 'in' | 'out' | 'full'
- * @param {boolean} showModeSelector 是否顯示模式切換按鈕（月曆觸發 true，異常清單觸發 false）
+ * @param {boolean} showModeSelector 是否顯示模式切換按鈕（月曆／今日補卡觸發 true，異常清單觸發 false）
  */
 function _renderMakeupFormHtml(container, date, mode, showModeSelector, preset = {}) {
     const tt = (k, fallback) => (typeof t === 'function' ? (t(k) || fallback) : fallback);
@@ -261,8 +259,16 @@ function _renderMakeupFormHtml(container, date, mode, showModeSelector, preset =
                 class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white focus:ring-indigo-500 focus:border-indigo-500">
         </div>`;
 
+    // A21：使用者自己開的補卡（今日補卡／月曆明細）用中性標題；
+    // 只有異常清單帶進來的（系統判定缺哪一張）才寫「未打上班卡」。
+    if (showModeSelector) {
+        formTitle = date === _makeupLocalDateKey()
+            ? tt('BTN_TODAY_MAKEUP', '今日補卡')
+            : tt('MAKEUP_FORM_DATE_LABEL', '補卡日期');
+    }
+
     const formHtml = `
-        <div class="p-4 ${showModeSelector ? '' : 'border-t border-gray-200'} fade-in ">
+        <div class="p-4 fade-in ">
             ${selectorHtml}
             <p class="font-semibold mb-2">${formTitle}：<span class="text-indigo-600">${date}</span></p>
             <div id="timeInputsContainer">${inputsHtml}</div>
@@ -439,7 +445,7 @@ function _leaveProofSectionHtml() {
             <div class="flex items-center gap-2">
                 <button type="button" id="leaveProofPick"
                         class="px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-600">
-                    📷 <span data-i18n="BTN_ADD_PHOTO">${tt('BTN_ADD_PHOTO', '拍照 / 選擇照片')}</span>
+                    <span aria-hidden="true">📷</span> <span data-i18n="BTN_ADD_PHOTO">${tt('BTN_ADD_PHOTO', '拍照 / 選擇照片')}</span>
                 </button>
                 <button type="button" id="leaveProofRemove"
                         class="hidden px-3 py-2 text-sm rounded-lg border border-rose-300 dark:border-rose-700 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-900/30">
@@ -507,509 +513,447 @@ function checkMakeupDeepLink() {
     history.replaceState(null, '', window.location.pathname);
 }
 
+/** A16：屬於「休假」群組的假別代碼（其餘為「請假」）；送出時 type 依此決定，資料格式不變 */
+const VACATION_KIND_CODES = ['annual', 'special', 'compensatory', 'typhoon'];
+
+/** 補卡確認框用：'2026-12-20T08:00' → '2026-12-20 08:00'（A21） */
+function _fmtConfirmDateTime(v) {
+    return String(v || '').replace('T', ' ');
+}
+
+/**
+ * 產生請假表單（A16：請假與休假合成一個表單，假別用分組選單）。
+ * @param {HTMLElement} container 彈窗內的表單容器
+ * @param {string} date 'YYYY-MM-DD'
+ */
+function _renderLeaveFormHtml(container, date) {
+    const esc = (v) => (typeof escapeHtml === 'function' ? escapeHtml(v) : String(v));
+    const opt = (code, key, zh) => `<option value="${code}">${esc(tOr(key, zh))}</option>`;
+    _pendingLeaveProof = null; // 重置上一次的照片
+
+    // U-M4：option 的 value 是固定代碼，不是翻譯後的文字；
+    // 後端 _helpers.js normalizeLeaveKind() 會把代碼正規化成中文再存。
+    const formHtml = `
+        <div class="p-4 fade-in">
+            <p class="font-semibold mb-2 text-orange-600">${esc(tOr('LEAVE_TITLE', '請假：'))}<span class="text-orange-600">${esc(date)}</span></p>
+            <div class="form-group mb-3">
+                <label for="leaveReason" class="block text-sm font-medium text-gray-700 mb-1 dark:text-gray-300">${esc(tOr('LEAVE_REASON_LABEL', '請假原因：'))}</label>
+                <select id="leaveReason" required
+                        class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white">
+                    <option value="">${esc(tOr('SELECT_LEAVE_REASON', '請選擇請假原因'))}</option>
+                    <optgroup label="${esc(tOr('LEAVE_GROUP_LEAVE', '請假'))}">
+                        ${opt('sick', 'LEAVE_SICK', '病假')}
+                        ${opt('personal', 'LEAVE_PERSONAL', '事假')}
+                        ${opt('other', 'LEAVE_OTHER', '其他')}
+                    </optgroup>
+                    <optgroup label="${esc(tOr('LEAVE_GROUP_VACATION', '休假'))}">
+                        ${opt('annual', 'VACATION_ANNUAL', '年假')}
+                        ${opt('special', 'VACATION_SPECIAL', '特休')}
+                        ${opt('compensatory', 'VACATION_COMPENSATORY', '補休')}
+                        ${opt('typhoon', 'VACATION_TYPHOON', '颱風假')}
+                    </optgroup>
+                </select>
+            </div>
+            <div class="form-group mb-3">
+                <label for="leaveNote" class="block text-sm font-medium text-gray-700 mb-1 dark:text-gray-300">${esc(tOr('NOTE_LABEL', '備註：'))}</label>
+                <textarea id="leaveNote" maxlength="200"
+                          class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white"
+                          rows="3" placeholder="${esc(tOr('LEAVE_PLACEHOLDER', '請輸入請假備註...'))}"></textarea>
+            </div>
+            ${_leaveProofSectionHtml()}
+            <button data-type="leave" data-date="${esc(date)}"
+                    class="submit-leave-btn w-full py-2 px-4 rounded-lg font-bold bg-orange-500 hover:bg-orange-600 text-white">
+                ${esc(tOr('SUBMIT_LEAVE', '提交請假'))}
+            </button>
+        </div>
+    `;
+    // ✅ XSS防護：使用 DOMPurify 淨化 HTML（保留 data-*）
+    container.innerHTML = DOMPurify.sanitize(formHtml);
+    if (typeof renderTranslations === 'function') renderTranslations(container);
+    // U-L7：預設停在「請選擇」（空值），逼使用者自己選，避免整批請假都被記成「病假」。
+    // 用 JS 設而非 selected 屬性，不受淨化影響。
+    const sel = container.querySelector('#leaveReason');
+    if (sel) sel.value = '';
+}
+
 /**
  * 集中綁定所有與打卡、異常相關的事件
  * 供 app.js 的 bindEvents 呼叫
+ *
+ * A1：補打卡／請假表單一律開在獨立彈窗（#makeup-modal）。
+ * 以前異常清單的表單長在頁面最底下（#adjustment-form-container），手機上在畫面外，
+ * 按了像沒反應；現在三個來源（異常清單、月曆明細、今日補卡）走同一個彈窗。
+ * admin 月曆「代員工補卡」(.adjust-btn-as-admin) 由 admin.js 自己處理。
  */
 function bindPunchEvents() {
+    const modalFormContainer = () => document.getElementById('makeup-modal-form-container');
 
-    // 1. 處理補打卡表單 (點擊 '補打卡' 按鈕)
-    // 2026-05-14：改用 document 事件委派，涵蓋三個來源：
-    //   - 首頁儀表板「異常記錄」清單（#abnormal-list）→ 渲染到 adjustmentFormContainer
-    //   - 員工月曆「+ 補打卡」(.makeup-from-calendar-btn) → 渲染到 #makeup-modal-form-container（獨立 modal）
-    //   - admin 月曆「+ 代員工補卡」(.adjust-btn-as-admin) → 由 admin.js 處理
-    if (adjustmentFormContainer) {
-        document.addEventListener('click', (e) => {
-            // 排除 admin 代補卡（由 admin.js 自己 handler）
-            if (e.target.classList.contains('adjust-btn-as-admin')) return;
+    // 1. 開啟表單／表單內的切換
+    document.addEventListener('click', (e) => {
+        // 排除 admin 代補卡（由 admin.js 自己 handler）
+        if (e.target.classList.contains('adjust-btn-as-admin')) return;
 
-            // 補卡原因 chip：點一下選取（可換），值寫進 #adjustReason
-            if (e.target.classList.contains('makeup-reason-btn')) {
-                const host = e.target.closest('#makeup-modal-form-container') || adjustmentFormContainer;
-                _selectMakeupReason(host, e.target.dataset.reason);
+        // 補卡原因 chip：點一下選取（可換），值寫進 #adjustReason
+        if (e.target.classList.contains('makeup-reason-btn')) {
+            const host = e.target.closest('#makeup-modal-form-container');
+            if (host) _selectMakeupReason(host, e.target.dataset.reason);
+            return;
+        }
+
+        // mode 切換按鈕（上班 / 下班 / 全日）
+        if (e.target.classList.contains('makeup-mode-btn')) {
+            const newMode = e.target.dataset.mode;
+            const date = e.target.dataset.date;
+            const container = e.target.closest('#makeup-modal-form-container');
+            if (container && newMode && date) {
+                _renderMakeupFormHtml(container, date, newMode, /* showModeSelector */ true,
+                    _readMakeupFormPreset(container));
+            }
+            return;
+        }
+
+        // 儀表板「今日補卡」：開 modal，預設模式依今天已打的卡決定（沒上班卡 → 補上班）
+        if (e.target.id === 'today-makeup-btn') {
+            const todayKey = _makeupLocalDateKey();
+            const container = _openMakeupModal();
+            if (!container) return;
+            _renderMakeupFormHtml(container, todayKey, 'in', /* showModeSelector */ true);
+            // 預設模式要看今天的紀錄，非同步取；取不到就維持「補上班」
+            const monthKey = todayKey.slice(0, 7);
+            if (typeof loadMonthDetailData === 'function') {
+                loadMonthDetailData(monthKey).then((days) => {
+                    const rec = (days || []).find((d) => d.date === todayKey);
+                    const mode = getTodayMakeupMode((rec && rec.record) || []);
+                    // 使用者可能已經動手了：只在還是初始狀態時才改預設
+                    const preset = _readMakeupFormPreset(container);
+                    if (mode !== 'in' && !preset.reason && !preset.note && container.querySelector('#timeInputsContainer')) {
+                        _renderMakeupFormHtml(container, todayKey, mode, true);
+                    }
+                }).catch(() => { /* 維持預設 */ });
+            }
+            return;
+        }
+
+        if (e.target.classList.contains('adjust-btn')) {
+            // 補打卡按鈕（異常清單或月曆明細）
+            const date = e.target.dataset.date;
+            const reason = e.target.dataset.reason;
+            const isFromCalendar = e.target.classList.contains('makeup-from-calendar-btn');
+            const targetContainer = _openMakeupModal();
+            if (!targetContainer) return;
+
+            // 預設 mode：
+            //   - STATUS_PUNCH_IN_MISSING → 'in'
+            //   - STATUS_PUNCH_OUT_MISSING → 'out'
+            //   - 其他（含月曆預設 STATUS_BOTH_MISSING）→ 'full'
+            let initialMode = 'full';
+            if (reason === 'STATUS_PUNCH_IN_MISSING') initialMode = 'in';
+            else if (reason === 'STATUS_PUNCH_OUT_MISSING') initialMode = 'out';
+
+            // 月曆觸發的補卡才顯示 mode selector（讓使用者切換 上/下/全日）
+            // 異常清單觸發的不顯示（reason 由系統判定，使用者不該切換）
+            // 例外：補「今天」永遠給 selector —— 今天還沒過完，系統判的「本日未打卡」
+            // 不代表要補全日，手機壞掉打不了上班卡時只需要補上班那一筆。
+            const isToday = date === _makeupLocalDateKey();
+            if (isToday && initialMode === 'full') initialMode = 'in';
+            _renderMakeupFormHtml(targetContainer, date, initialMode, isFromCalendar || isToday);
+        } else if (e.target.classList.contains('leave-btn')) {
+            // 請假按鈕（A16：請假與休假同一個表單）
+            const targetContainer = _openMakeupModal('LEAVE_MODAL_TITLE', '請假申請');
+            if (!targetContainer) return;
+            _renderLeaveFormHtml(targetContainer, e.target.dataset.date);
+        }
+    });
+
+    // 2. 處理補打卡、請假表單的提交（document delegation）
+    document.addEventListener('click', async (e) => {
+        const adjustButton = e.target.closest('.submit-adjust-btn');
+        const leaveButton = e.target.closest('.submit-leave-btn');
+        if (!adjustButton && !leaveButton) return;
+
+        const hostContainer = modalFormContainer();
+        if (!hostContainer || !hostContainer.contains(e.target)) return;
+        // 送出成功：清表單、關彈窗、重抓資料（月曆＋當日明細＋異常清單）
+        const finishSuccess = () => {
+            _closeMakeupModal();
+            _refreshAfterApplication();
+        };
+
+        if (adjustButton) {
+            // 🌟 修正點 (問題8.6)：補打卡前添加確認
+            const loadingText = t('LOADING') || '處理中...';
+            const type = adjustButton.dataset.type;
+
+            // U-M3 防重入：補全日會連打兩支 API，中途再點一次按鈕就會重複送出上班申請
+            if (_adjustSubmitInFlight) {
+                showNotification(t('MSG_PUNCH_IN_PROGRESS') || '正在提交中，請稍候...', 'warning');
                 return;
             }
 
-            // mode 切換按鈕（上班 / 下班 / 全日）：modal 與儀表板內嵌表單（補今天）都可能出現
-            if (e.target.classList.contains('makeup-mode-btn')) {
-                const newMode = e.target.dataset.mode;
-                const date = e.target.dataset.date;
-                const container = e.target.closest('#makeup-modal-form-container') || adjustmentFormContainer;
-                if (container && newMode && date) {
-                    _renderMakeupFormHtml(container, date, newMode, /* showModeSelector */ true,
-                        _readMakeupFormPreset(container));
+            // 補卡原因必選（chip 快選），備註可空
+            const makeupReason = hostContainer.querySelector('#adjustReason')?.value || '';
+            if (!makeupReason) {
+                showNotification(tOr('MSG_SELECT_MAKEUP_REASON', '請先選擇補卡原因'), 'error');
+                hostContainer.querySelector('#makeupReasonChips')?.scrollIntoView?.({ block: 'center' });
+                return;
+            }
+            const makeupNote = (hostContainer.querySelector('#adjustNote')?.value || '').trim();
+
+            // 判斷是否為全日打卡（兩個時間輸入框都存在）
+            const adjustInTimeInput = document.getElementById("adjustInTime");
+            const adjustOutTimeInput = document.getElementById("adjustOutTime");
+            const isBothTimeInputs = adjustInTimeInput && adjustOutTimeInput;
+
+            let inDateTime, outDateTime;
+
+            if (isBothTimeInputs) {
+                // 全日打卡：需要兩個時間
+                inDateTime = adjustInTimeInput?.value;
+                outDateTime = adjustOutTimeInput?.value;
+
+                if (!inDateTime || !outDateTime) {
+                    showNotification(t("MSG_PLEASE_SELECT_PUNCH_TIMES"), "error");
+                    return;
                 }
-                return;
+                if (!validateAdjustTime(inDateTime)) return;
+                // 補全日但下班時間還沒到：後端會拒絕那一張（ERR_PUNCH_TIME_FUTURE），
+                // 先在這裡擋下並講清楚該怎麼做，免得上班送出去、下班被退
+                if (new Date(outDateTime) > getMakeupMaxDate()) {
+                    showNotification(tOr('MAKEUP_ERR_OUT_NOT_YET',
+                        '下班時間還沒到，不能先補。請改選「只補上班」，下班後再打卡或補下班。'), 'error');
+                    return;
+                }
+                if (!validateAdjustTime(outDateTime)) return;
+
+                // 檢查下班時間是否晚於上班時間
+                if (new Date(outDateTime) <= new Date(inDateTime)) {
+                    showNotification(t("MSG_OUT_BEFORE_IN"), "error");
+                    return;
+                }
+
+                // 添加確認對話框
+                const confirmMsg = t('CONFIRM_REPAIR_BOTH', {
+                    in: _fmtConfirmDateTime(inDateTime), out: _fmtConfirmDateTime(outDateTime),
+                });
+                const confirmed = await showConfirmDialog(confirmMsg);
+                if (!confirmed) return;
+
+            } else {
+                // 單次打卡
+                const adjustDateTimeInput = document.getElementById("adjustDateTime");
+                const datetime = adjustDateTimeInput?.value;
+                if (!datetime) {
+                    showNotification(t("MSG_PLEASE_SELECT_REPAIR_DATETIME"), "error");
+                    return;
+                }
+                if (!validateAdjustTime(datetime)) return;
+                inDateTime = type === 'in' ? datetime : null;
+                outDateTime = type === 'out' ? datetime : null;
+
+                // 添加確認對話框
+                const typeText = t(type === 'in' ? 'PUNCH_IN' : 'PUNCH_OUT');
+                const confirmMsg = t('CONFIRM_REPAIR_SINGLE', { type: typeText, datetime: _fmtConfirmDateTime(datetime) });
+                const confirmed = await showConfirmDialog(confirmMsg);
+                if (!confirmed) return;
             }
 
-            // 儀表板「今日補卡」：開 modal，預設模式依今天已打的卡決定（沒上班卡 → 補上班）
-            if (e.target.id === 'today-makeup-btn') {
-                const todayKey = _localDateKey();
-                const container = _openMakeupModal();
-                if (!container) return;
-                _renderMakeupFormHtml(container, todayKey, 'in', /* showModeSelector */ true);
-                // 預設模式要看今天的紀錄，非同步取；取不到就維持「補上班」
-                const monthKey = todayKey.slice(0, 7);
-                if (typeof loadMonthDetailData === 'function') {
-                    loadMonthDetailData(monthKey).then((days) => {
-                        const rec = (days || []).find((d) => d.date === todayKey);
-                        const mode = getTodayMakeupMode((rec && rec.record) || []);
-                        // 使用者可能已經動手了：只在還是初始狀態時才改預設
-                        const preset = _readMakeupFormPreset(container);
-                        if (mode !== 'in' && !preset.reason && !preset.note && container.querySelector('#timeInputsContainer')) {
-                            _renderMakeupFormHtml(container, todayKey, mode, true);
+            generalButtonState(adjustButton, 'processing', loadingText);
+            _adjustSubmitInFlight = true;
+
+            const lat = 0; // 補卡不需精確 GPS
+            const lng = 0;
+            // F-L5：備註只留極簡裝置標記（例：iOS/LINE），不再把整串 userAgent
+            // 寫進人資紀錄並顯示給管理員
+            const noteTag = (typeof deviceTag === 'function') ? deviceTag() : '';
+            // 備註 = 員工補充說明 +（裝置標記）；原因另以代碼送，後端轉中文一起寫進 note
+            const noteText = makeupNote ? (noteTag ? `${makeupNote}（${noteTag}）` : makeupNote) : noteTag;
+
+            try {
+                if (type === 'full') {
+                    // 全日打卡：需要提交上班和下班兩次
+                    // U-M3：上班成功、下班失敗時，若使用者直接再按一次「補全日」，
+                    // 上班那筆會被重複送出（後端會多一筆待審核）。用 _fullDayInSubmitted
+                    // 記住「這一天的上班已經送出去了」，重送時只補下班。
+                    const dayKey = String(inDateTime).slice(0, 10);
+
+                    if (!_fullDayInSubmitted[dayKey]) {
+                        const inRes = await callApifetch({
+                            action: 'adjustPunch',
+                            type: "上班",
+                            lat: lat,
+                            lng: lng,
+                            datetime: new Date(inDateTime).toISOString(),
+                            note: noteText,
+                            reason: makeupReason,
+                        }, "loadingMsg");
+
+                        if (!inRes.ok) {
+                            const msg = t(inRes.code || "UNKNOWN_ERROR", inRes.params || {});
+                            showNotification(t("MSG_PUNCH_IN_FAILED", { msg: msg }), "error");
+                            return;
                         }
-                    }).catch(() => { /* 維持預設 */ });
-                }
-                return;
-            }
-
-            if (e.target.classList.contains('adjust-btn')) {
-                // 補打卡按鈕處理邏輯
-                const date = e.target.dataset.date;
-                const reason = e.target.dataset.reason;
-
-                // 2026-05-14：判斷渲染目標
-                //   來自月曆 → 開 modal 並渲染到 modal 內 form container（獨立申請流程）
-                //   來自儀表板異常清單 → 渲染到 adjustmentFormContainer（原邏輯）
-                const isFromCalendar = e.target.classList.contains('makeup-from-calendar-btn');
-                const targetContainer = isFromCalendar ? _openMakeupModal() : adjustmentFormContainer;
-                if (!targetContainer) return;
-
-                // 預設 mode：
-                //   - STATUS_PUNCH_IN_MISSING → 'in'
-                //   - STATUS_PUNCH_OUT_MISSING → 'out'
-                //   - 其他（含月曆預設 STATUS_BOTH_MISSING）→ 'full'
-                let initialMode = 'full';
-                if (reason === 'STATUS_PUNCH_IN_MISSING') initialMode = 'in';
-                else if (reason === 'STATUS_PUNCH_OUT_MISSING') initialMode = 'out';
-
-                // 月曆觸發的補卡才顯示 mode selector（讓使用者切換 上/下/全日）
-                // 異常清單觸發的不顯示（reason 由系統判定，使用者不該切換）
-                // 例外：補「今天」永遠給 selector —— 今天還沒過完，系統判的「本日未打卡」
-                // 不代表要補全日，手機壞掉打不了上班卡時只需要補上班那一筆。
-                const isToday = date === _localDateKey();
-                if (isToday && initialMode === 'full') initialMode = 'in';
-                _renderMakeupFormHtml(targetContainer, date, initialMode, isFromCalendar || isToday);
-            } else if (e.target.classList.contains('leave-btn')) {
-                // 請假按鈕處理邏輯
-                const date = e.target.dataset.date;
-                // 來自月曆（.from-calendar）→ 開 modal；來自儀表板異常清單 → 內嵌表單
-                const isFromCalendar = e.target.classList.contains('from-calendar');
-                const targetContainer = isFromCalendar
-                    ? _openMakeupModal('LEAVE_MODAL_TITLE', '請假申請')
-                    : adjustmentFormContainer;
-                if (!targetContainer) return;
-                _pendingLeaveProof = null; // 重置上一次的照片
-
-                const formHtml = `
-                    <div class="p-4 ${isFromCalendar ? '' : 'border-t border-gray-200'} fade-in ">
-                        <p class="font-semibold mb-2 text-orange-600">${t('LEAVE_TITLE') || '請假：'}<span class="text-orange-600">${date}</span></p>
-                        <div class="form-group mb-3">
-                            <label for="leaveReason" class="block text-sm font-medium text-gray-700 mb-1 dark:text-gray-300">${t('LEAVE_REASON_LABEL') || '請假原因：'}</label>
-                            <select id="leaveReason" required
-                                    class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white">
-                                <!-- U-M4：value 是固定代碼，不是翻譯後的文字。
-                                     以前 value 用 t('LEAVE_SICK')，越南籍員工的病假存成 'Nghỉ ốm'，
-                                     薪資扣款規則（只認中文）比不到、管理端統計被拆成好幾類。
-                                     後端 _helpers.js normalizeLeaveKind() 會把代碼正規化成中文再存。 -->
-                                <option value="">${tOr('SELECT_LEAVE_REASON', '請選擇請假原因')}</option>
-                                <option value="sick">${tOr('LEAVE_SICK', '病假')}</option>
-                                <option value="personal">${tOr('LEAVE_PERSONAL', '事假')}</option>
-                                <option value="other">${tOr('LEAVE_OTHER', '其他')}</option>
-                            </select>
-                        </div>
-                        <div class="form-group mb-3">
-                            <label for="leaveNote" class="block text-sm font-medium text-gray-700 mb-1 dark:text-gray-300">${t('NOTE_LABEL') || '備註：'}</label>
-                            <textarea id="leaveNote"
-                                      class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white"
-                                      rows="3" placeholder="${t('LEAVE_PLACEHOLDER') || '請輸入請假備註...'}"></textarea>
-                        </div>
-                        ${_leaveProofSectionHtml()}
-                        <button data-type="leave" data-date="${date}"
-                                class="submit-leave-btn w-full py-2 px-4 rounded-lg font-bold bg-orange-500 hover:bg-orange-600 text-white">
-                            ${t('SUBMIT_LEAVE') || '提交請假'}
-                        </button>
-                    </div>
-                `;
-                // ✅ XSS防護：使用 DOMPurify 淨化 HTML（保留 data-* 與 input capture）
-                targetContainer.innerHTML = DOMPurify.sanitize(formHtml);
-                if (typeof renderTranslations === 'function') renderTranslations(targetContainer);
-                // U-L7：預設停在「請選擇請假原因」（空值），逼使用者自己選，
-                // 避免整批請假都被記成「病假」。用 JS 設而非 selected 屬性，不受淨化影響。
-                const leaveReasonSel = targetContainer.querySelector('#leaveReason');
-                if (leaveReasonSel) leaveReasonSel.value = '';
-            } else if (e.target.classList.contains('vacation-btn')) {
-                // 休假按鈕處理邏輯
-                const date = e.target.dataset.date;
-                const isFromCalendar = e.target.classList.contains('from-calendar');
-                const targetContainer = isFromCalendar
-                    ? _openMakeupModal('VACATION_MODAL_TITLE', '休假申請')
-                    : adjustmentFormContainer;
-                if (!targetContainer) return;
-
-                const formHtml = `
-                    <div class="p-4 ${isFromCalendar ? '' : 'border-t border-gray-200'} fade-in ">
-                        <p class="font-semibold mb-2 text-green-600">${t('VACATION_TITLE') || '休假：'}<span class="text-green-600">${date}</span></p>
-                        <div class="form-group mb-3">
-                            <label for="vacationType" class="block text-sm font-medium text-gray-700 mb-1 dark:text-gray-300">${t('VACATION_TYPE_LABEL') || '休假類型：'}</label>
-                            <select id="vacationType"
-                                    class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white">
-                                <option value="annual">${tOr('VACATION_ANNUAL', '年假')}</option>
-                                <option value="special">${tOr('VACATION_SPECIAL', '特休')}</option>
-                                <option value="compensatory">${tOr('VACATION_COMPENSATORY', '補休')}</option>
-                                <option value="typhoon">${tOr('VACATION_TYPHOON', '颱風假')}</option>
-                            </select>
-                        </div>
-                        <div class="form-group mb-3">
-                            <label for="vacationNote" class="block text-sm font-medium text-gray-700 mb-1 dark:text-gray-300">${t('NOTE_LABEL') || '備註：'}</label>
-                            <textarea id="vacationNote"
-                                      class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white"
-                                      rows="3" placeholder="${t('VACATION_PLACEHOLDER') || '請輸入休假備註...'}"></textarea>
-                        </div>
-                        <button data-type="vacation" data-date="${date}"
-                                class="submit-vacation-btn w-full py-2 px-4 rounded-lg font-bold bg-green-500 hover:bg-green-600 text-white">
-                            ${t('SUBMIT_VACATION') || '提交休假'}
-                        </button>
-                    </div>
-                `;
-                // ✅ XSS防護：使用 DOMPurify 淨化 HTML
-                targetContainer.innerHTML = DOMPurify.sanitize(formHtml);
-                if (typeof renderTranslations === 'function') renderTranslations(targetContainer);
-            }
-        });
-
-        // 2. 處理補打卡、請假、休假表單的提交
-        // 2026-05-14：改為 document delegation，同時涵蓋 adjustmentFormContainer 與 #makeup-modal-form-container
-        document.addEventListener('click', async (e) => {
-            const adjustButton = e.target.closest('.submit-adjust-btn');
-            const leaveButton = e.target.closest('.submit-leave-btn');
-            const vacationButton = e.target.closest('.submit-vacation-btn');
-
-            // 偵測按鈕在哪個容器（決定要 reset 哪個 + 是否關 modal）
-            const inModal = !!(adjustButton || leaveButton || vacationButton) &&
-                !!(e.target.closest('#makeup-modal-form-container'));
-            const hostContainer = inModal
-                ? document.getElementById('makeup-modal-form-container')
-                : adjustmentFormContainer;
-
-            if (adjustButton) {
-                // 🌟 修正點 (問題8.6)：補打卡前添加確認
-                const loadingText = t('LOADING') || '處理中...';
-                const type = adjustButton.dataset.type;
-
-                // U-M3 防重入：補全日會連打兩支 API，中途再點一次按鈕就會重複送出上班申請
-                if (_adjustSubmitInFlight) {
-                    showNotification(t('MSG_PUNCH_IN_PROGRESS') || '正在提交中，請稍候...', 'warning');
-                    return;
-                }
-
-                // 補卡原因必選（chip 快選），備註可空
-                const makeupReason = hostContainer?.querySelector('#adjustReason')?.value || '';
-                if (!makeupReason) {
-                    showNotification(tOr('MSG_SELECT_MAKEUP_REASON', '請先選擇補卡原因'), 'error');
-                    hostContainer?.querySelector('#makeupReasonChips')?.scrollIntoView?.({ block: 'center' });
-                    return;
-                }
-                const makeupNote = (hostContainer?.querySelector('#adjustNote')?.value || '').trim();
-
-                // 判斷是否為全日打卡（兩個時間輸入框都存在）
-                const adjustInTimeInput = document.getElementById("adjustInTime");
-                const adjustOutTimeInput = document.getElementById("adjustOutTime");
-                const isBothTimeInputs = adjustInTimeInput && adjustOutTimeInput;
-
-                let inDateTime, outDateTime;
-
-                if (isBothTimeInputs) {
-                    // 全日打卡：需要兩個時間
-                    inDateTime = adjustInTimeInput?.value;
-                    outDateTime = adjustOutTimeInput?.value;
-
-                    if (!inDateTime || !outDateTime) {
-                        showNotification(t("MSG_PLEASE_SELECT_PUNCH_TIMES"), "error");
-                        return;
-                    }
-                    if (!validateAdjustTime(inDateTime) || !validateAdjustTime(outDateTime)) return;
-
-                    // 檢查下班時間是否晚於上班時間
-                    if (new Date(outDateTime) <= new Date(inDateTime)) {
-                        showNotification(t("MSG_OUT_BEFORE_IN"), "error");
-                        return;
+                        _fullDayInSubmitted[dayKey] = true;
                     }
 
-                    // 添加確認對話框
-                    const confirmMsg = t('CONFIRM_REPAIR_BOTH', { in: inDateTime, out: outDateTime });
-                    const confirmed = await showConfirmDialog(confirmMsg);
-                    if (!confirmed) return;
+                    const outRes = await callApifetch({
+                        action: 'adjustPunch',
+                        type: "下班",
+                        lat: lat,
+                        lng: lng,
+                        datetime: new Date(outDateTime).toISOString(),
+                        note: noteText,
+                        reason: makeupReason,
+                    }, "loadingMsg");
 
+                    if (outRes.ok) {
+                        delete _fullDayInSubmitted[dayKey];
+                        showNotification(t("MSG_FULL_DAY_MAKEUP_SUCCESS"), "success");
+                        finishSuccess();
+                    } else {
+                        // 下班失敗：上班已經送出去了，所以把表單自動切成「只補下班」，
+                        // 使用者按第二次就只會補下班，不會再送一次上班。
+                        const msg = t(outRes.code || "UNKNOWN_ERROR", outRes.params || {});
+                        showNotification(tOr("MSG_PUNCH_IN_SENT_RETRY_OUT",
+                            "上班補卡已送出，只差下班：{msg}。請確認下班時間後再送一次。", { msg }), "warning");
+                        _renderMakeupFormHtml(hostContainer, dayKey, 'out', true,
+                            { reason: makeupReason, note: makeupNote });
+                        const outEl = hostContainer.querySelector('#adjustDateTime');
+                        if (outEl) outEl.value = outDateTime;
+                    }
                 } else {
                     // 單次打卡
-                    const adjustDateTimeInput = document.getElementById("adjustDateTime");
-                    const datetime = adjustDateTimeInput?.value;
-                    if (!datetime) {
-                        showNotification(t("MSG_PLEASE_SELECT_REPAIR_DATETIME"), "error");
-                        return;
-                    }
-                    if (!validateAdjustTime(datetime)) return;
-                    inDateTime = type === 'in' ? datetime : null;
-                    outDateTime = type === 'out' ? datetime : null;
-
-                    // 添加確認對話框
-                    const typeText = t(type === 'in' ? 'PUNCH_IN' : 'PUNCH_OUT');
-                    const confirmMsg = t('CONFIRM_REPAIR_SINGLE', { type: typeText, datetime: datetime });
-                    const confirmed = await showConfirmDialog(confirmMsg);
-                    if (!confirmed) return;
-                }
-
-                generalButtonState(adjustButton, 'processing', loadingText);
-                _adjustSubmitInFlight = true;
-
-                const lat = 0; // 補卡不需精確 GPS
-                const lng = 0;
-                // F-L5：備註只留極簡裝置標記（例：iOS/LINE），不再把整串 userAgent
-                // 寫進人資紀錄並顯示給管理員
-                const noteTag = (typeof deviceTag === 'function') ? deviceTag() : '';
-                // 備註 = 員工補充說明 +（裝置標記）；原因另以代碼送，後端轉中文一起寫進 note
-                const noteText = makeupNote ? (noteTag ? `${makeupNote}（${noteTag}）` : makeupNote) : noteTag;
-
-                try {
-                    if (type === 'full') {
-                        // 全日打卡：需要提交上班和下班兩次
-                        // U-M3：上班成功、下班失敗時，若使用者直接再按一次「補全日」，
-                        // 上班那筆會被重複送出（後端會多一筆待審核）。用 _fullDayInSubmitted
-                        // 記住「這一天的上班已經送出去了」，重送時只補下班。
-                        const dayKey = String(inDateTime).slice(0, 10);
-
-                        if (!_fullDayInSubmitted[dayKey]) {
-                            const inRes = await callApifetch({
-                                action: 'adjustPunch',
-                                type: "上班",
-                                lat: lat,
-                                lng: lng,
-                                datetime: new Date(inDateTime).toISOString(),
-                                note: noteText,
-                                reason: makeupReason,
-                            }, "loadingMsg");
-
-                            if (!inRes.ok) {
-                                const msg = t(inRes.code || "UNKNOWN_ERROR", inRes.params || {});
-                                showNotification(t("MSG_PUNCH_IN_FAILED", { msg: msg }), "error");
-                                return;
-                            }
-                            _fullDayInSubmitted[dayKey] = true;
-                        }
-
-                        const outRes = await callApifetch({
-                            action: 'adjustPunch',
-                            type: "下班",
-                            lat: lat,
-                            lng: lng,
-                            datetime: new Date(outDateTime).toISOString(),
-                            note: noteText,
-                            reason: makeupReason,
-                        }, "loadingMsg");
-
-                        if (outRes.ok) {
-                            delete _fullDayInSubmitted[dayKey];
-                            showNotification(t("MSG_FULL_DAY_MAKEUP_SUCCESS"), "success");
-                            hostContainer.replaceChildren();
-                            if (inModal) _closeMakeupModal();
-                            refreshAbnormalAfterApplication();
-                            _refreshCalendarAfterMakeup();
-                        } else {
-                            // 下班失敗：上班已經送出去了，所以把表單自動切成「只補下班」，
-                            // 使用者按第二次就只會補下班，不會再送一次上班。
-                            const msg = t(outRes.code || "UNKNOWN_ERROR", outRes.params || {});
-                            showNotification(tOr("MSG_PUNCH_IN_SENT_RETRY_OUT",
-                                "上班補卡已送出，只差下班：{msg}。請確認下班時間後再送一次。", { msg }), "warning");
-                            if (hostContainer) {
-                                _renderMakeupFormHtml(hostContainer, dayKey, 'out', inModal,
-                                    { reason: makeupReason, note: makeupNote });
-                                const outEl = hostContainer.querySelector('#adjustDateTime');
-                                if (outEl) outEl.value = outDateTime;
-                            }
-                        }
-                    } else {
-                        // 單次打卡
-                        const datetime = inDateTime || outDateTime;
-                        const res = await callApifetch({
-                            action: 'adjustPunch',
-                            type: type === 'in' ? "上班" : "下班",
-                            lat: lat,
-                            lng: lng,
-                            datetime: new Date(datetime).toISOString(),
-                            note: noteText,
-                            reason: makeupReason,
-                        }, "loadingMsg");
-                        const msg = t(res.code || "UNKNOWN_ERROR", res.params || {});
-                        showNotification(msg, res.ok ? "success" : "error");
-
-                        if (res.ok) {
-                            // 只補下班成功 → 這一天的「上班已送出」旗標可以清掉了
-                            delete _fullDayInSubmitted[String(datetime).slice(0, 10)];
-                            hostContainer.replaceChildren();
-                            if (inModal) _closeMakeupModal();
-                            refreshAbnormalAfterApplication();
-                            _refreshCalendarAfterMakeup();
-                        }
-                    }
-
-                } catch (err) {
-                    console.error(err);
-                    showNotification(t('NETWORK_ERROR') || '網絡錯誤', 'error');
-                } finally {
-                    _adjustSubmitInFlight = false;
-                    if (hostContainer && hostContainer.children.length > 0) {
-                        generalButtonState(adjustButton, 'idle');
-                    }
-                }
-            } else if (leaveButton) {
-                // 🌟 修正點 (問題8.6)：請假申請前添加確認
-                const loadingText = tOr('MSG_SUBMITTING', '提交中...'); // U-L5：改走 i18n
-                const date = leaveButton.dataset.date;
-                const reason = document.getElementById("leaveReason").value;
-                const note = document.getElementById("leaveNote").value;
-
-                if (!reason) {
-                    showNotification(t('SELECT_LEAVE_REASON') || "請選擇請假原因", "error");
-                    return;
-                }
-
-                // 病假未附證明 → 二次確認（鼓勵附但不強制）
-                const sickText = t('LEAVE_SICK') || '病假';
-                if (reason === sickText && !_pendingLeaveProof) {
-                    const proofConfirm = t('MSG_SICK_NO_PROOF_CONFIRM') || '病假未附證明照片，確定要提交嗎？';
-                    const proceed = await showConfirmDialog(proofConfirm);
-                    if (!proceed) return;
-                }
-
-                // 添加確認對話框
-                const confirmMsg = t('CONFIRM_LEAVE_VACATION', { date: date, reason: reason });
-                const confirmed = await showConfirmDialog(confirmMsg);
-
-                if (!confirmed) {
-                    return; // 用戶取消操作
-                }
-
-                generalButtonState(leaveButton, 'processing', loadingText);
-
-                try {
+                    const datetime = inDateTime || outDateTime;
                     const res = await callApifetch({
-                        action: 'submitLeave',
-                        date: date,
-                        type: 'leave',
-                        reason: reason,
-                        note: note || '',
-                        photo: _pendingLeaveProof || ''
+                        action: 'adjustPunch',
+                        type: type === 'in' ? "上班" : "下班",
+                        lat: lat,
+                        lng: lng,
+                        datetime: new Date(datetime).toISOString(),
+                        note: noteText,
+                        reason: makeupReason,
                     }, "loadingMsg");
-
-                    const msg = res.ok ? (t('LEAVE_SUBMIT_SUCCESS') || "請假申請已提交") : (res.msg || (t(res.code) || t('LEAVE_SUBMIT_FAILURE') || "請假申請失敗"));
+                    const msg = t(res.code || "UNKNOWN_ERROR", res.params || {});
                     showNotification(msg, res.ok ? "success" : "error");
 
                     if (res.ok) {
-                        _pendingLeaveProof = null;
-                        hostContainer.replaceChildren();
-                        if (inModal) _closeMakeupModal();
-                        refreshAbnormalAfterApplication();
-                        _refreshCalendarAfterMakeup();
-                    }
-
-                } catch (err) {
-                    console.error(err);
-                    showNotification(t('MSG_NETWORK_ERROR_RETRY'), 'error');
-                } finally {
-                    if (hostContainer && hostContainer.children.length > 0) {
-                        generalButtonState(leaveButton, 'idle');
+                        // 只補下班成功 → 這一天的「上班已送出」旗標可以清掉了
+                        delete _fullDayInSubmitted[String(datetime).slice(0, 10)];
+                        finishSuccess();
                     }
                 }
-            } else if (vacationButton) {
-                // 🌟 修正點 (問題8.6)：休假申請前添加確認
-                const loadingText = tOr('MSG_SUBMITTING', '提交中...'); // U-L5：改走 i18n
-                const date = vacationButton.dataset.date;
-                const vacationType = document.getElementById("vacationType").value;
-                const note = document.getElementById("vacationNote").value;
 
-                if (!vacationType) {
-                    showNotification(t('SELECT_VACATION_TYPE') || "請選擇休假類型", "error");
-                    return;
-                }
-
-                // 添加確認對話框
-                const confirmMsg = t('CONFIRM_LEAVE_VACATION', { date: date, reason: vacationType });
-                const confirmed = await showConfirmDialog(confirmMsg);
-
-                if (!confirmed) {
-                    return; // 用戶取消操作
-                }
-
-                generalButtonState(vacationButton, 'processing', loadingText);
-
-                try {
-                    const res = await callApifetch({
-                        action: 'submitLeave',
-                        date: date,
-                        type: 'vacation',
-                        reason: vacationType,
-                        note: note || ''
-                    }, "loadingMsg");
-
-                    const msg = res.ok ? (t('VACATION_SUBMIT_SUCCESS') || "休假申請已提交") : (res.msg || (t('VACATION_SUBMIT_FAILURE') || "休假申請失敗"));
-                    showNotification(msg, res.ok ? "success" : "error");
-
-                    if (res.ok) {
-                        hostContainer.replaceChildren();
-                        if (inModal) _closeMakeupModal();
-                        refreshAbnormalAfterApplication();
-                        _refreshCalendarAfterMakeup();
-                    }
-
-                } catch (err) {
-                    console.error(err);
-                    showNotification(t('MSG_NETWORK_ERROR_RETRY'), 'error');
-                } finally {
-                    if (hostContainer && hostContainer.children.length > 0) {
-                        generalButtonState(vacationButton, 'idle');
-                    }
+            } catch (err) {
+                console.error(err);
+                showNotification(t('NETWORK_ERROR') || '網絡錯誤', 'error');
+            } finally {
+                _adjustSubmitInFlight = false;
+                if (hostContainer.children.length > 0) {
+                    generalButtonState(adjustButton, 'idle');
                 }
             }
-        });
-    }
+        } else if (leaveButton) {
+            // 🌟 修正點 (問題8.6)：請假申請前添加確認
+            const loadingText = tOr('MSG_SUBMITTING', '提交中...'); // U-L5：改走 i18n
+            const date = leaveButton.dataset.date;
+            const reasonSel = document.getElementById("leaveReason");
+            const reason = reasonSel ? reasonSel.value : '';
+            const note = document.getElementById("leaveNote")?.value || '';
+
+            if (!reason) {
+                showNotification(t('SELECT_LEAVE_REASON') || "請選擇請假原因", "error");
+                return;
+            }
+            // A16：假別代碼決定送「請假」還是「休假」，後端資料格式不變
+            const isVacation = VACATION_KIND_CODES.includes(reason);
+            // A4：確認框顯示翻譯後的假別名稱，不是代碼（sick / annual）
+            const reasonLabel = (reasonSel.selectedOptions[0]?.textContent || reason).trim();
+
+            // 病假未附證明 → 二次確認（鼓勵附但不強制）
+            if (reason === 'sick' && !_pendingLeaveProof) {
+                const proofConfirm = t('MSG_SICK_NO_PROOF_CONFIRM') || '病假未附證明照片，確定要提交嗎？';
+                const proceed = await showConfirmDialog(proofConfirm);
+                if (!proceed) return;
+            }
+
+            const confirmMsg = t('CONFIRM_LEAVE_VACATION', { date: date, reason: reasonLabel });
+            const confirmed = await showConfirmDialog(confirmMsg);
+            if (!confirmed) return; // 用戶取消操作
+
+            generalButtonState(leaveButton, 'processing', loadingText);
+
+            try {
+                const res = await callApifetch({
+                    action: 'submitLeave',
+                    date: date,
+                    type: isVacation ? 'vacation' : 'leave',
+                    reason: reason,
+                    note: note,
+                    photo: _pendingLeaveProof || ''
+                }, "loadingMsg");
+
+                const msg = res.ok
+                    ? tOr(isVacation ? 'VACATION_SUBMIT_SUCCESS' : 'LEAVE_SUBMIT_SUCCESS', '請假申請已提交')
+                    : apiErrorText(res, 'LEAVE_SUBMIT_FAILURE');
+                showNotification(msg, res.ok ? "success" : "error");
+
+                if (res.ok) {
+                    _pendingLeaveProof = null;
+                    finishSuccess();
+                }
+
+            } catch (err) {
+                console.error(err);
+                showNotification(t('MSG_NETWORK_ERROR_RETRY'), 'error');
+            } finally {
+                if (hostContainer.children.length > 0) {
+                    generalButtonState(leaveButton, 'idle');
+                }
+            }
+        }
+    });
 }
 
 /**
- * 月曆補卡 / 請假 / 休假成功後刷新月曆 (若使用者在月曆 tab)
- * 觸發 getMonthlyDailyStatus 重新撈，重畫月曆 + 詳情卡
+ * 補打卡／請假送出成功後，重抓一次資料並重畫所有會受影響的畫面。
+ *
+ * A30：以前「刷新異常清單」與「刷新月曆」各自清快取、各打一次 getCalendarSummary，
+ * 同一個月連打兩次。現在先等月曆重抓（結果會寫回 month 快取），異常清單與今日紀錄
+ * 直接讀快取；月曆正在看別的月份時才會多打一次當月。
+ * A2：月曆重畫後，把目前開著的「當日明細」也重畫（按鈕要跟著消失、狀態要更新）。
  */
-function _refreshCalendarAfterMakeup() {
+async function _refreshAfterApplication() {
     try {
         if (typeof cacheManager !== 'undefined' && cacheManager?.clear) {
-            cacheManager.clear('month');
-        }
-    } catch (_) { /* cache 失敗不影響流程 */ }
-    if (typeof renderCalendar === 'function') {
-        try {
-            // renderCalendar(date, isrefresh=true) — 用 state.currentMonthDate 重撈該月
-            const dateToRender = (typeof currentMonthDate !== 'undefined' && currentMonthDate)
-                ? currentMonthDate : new Date();
-            renderCalendar(dateToRender, true);
-        } catch (_) { /* ignore */ }
-    }
-}
-
-// 補打卡／請假／休假成功後刷新異常列表（讓「審核中」徽章立即出現）
-function refreshAbnormalAfterApplication() {
-    try {
-        if (typeof cacheManager !== 'undefined' && cacheManager?.clear) {
-            // 必須連 month 一起清：checkAbnormal 內部走 loadMonthDetailData，
-            // 若 month 快取還是送出前的舊資料，會把舊狀態重算成異常清單再快取 5 分鐘，
+            // month 一定要清：異常清單走 loadMonthDetailData，快取若是送出前的舊資料，
             // 員工看不到「審核中」而重複申請
             cacheManager.clear('month');
             cacheManager.clear('abnormal');
         }
     } catch (_) { /* cache 失敗不影響流程 */ }
+
+    if (typeof renderCalendar === 'function') {
+        try {
+            const dateToRender = (typeof currentMonthDate !== 'undefined' && currentMonthDate)
+                ? currentMonthDate : new Date();
+            await renderCalendar(dateToRender, true);
+            const card = document.getElementById('daily-records-card');
+            if (card && card.style.display !== 'none' && card.dataset.date
+                && typeof renderDailyRecords === 'function') {
+                await renderDailyRecords(card.dataset.date);
+            }
+        } catch (_) { /* ignore */ }
+    }
     if (typeof checkAbnormal === 'function') {
         checkAbnormal(1, true).catch(err => console.error('刷新異常記錄失敗:', err));
     }
+    if (typeof renderTodayPunches === 'function') {
+        renderTodayPunches().catch(() => { /* ignore */ });
+    }
+}
+
+// 舊名稱保留（其他模組若還在呼叫不會壞），一律走合併後的流程
+function refreshAbnormalAfterApplication() {
+    return _refreshAfterApplication();
 }
 // #endregion
 

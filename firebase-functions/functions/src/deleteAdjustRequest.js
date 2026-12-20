@@ -1,18 +1,22 @@
 /**
- * deleteAdjustRequest — 員工刪除自己尚未通過的補卡申請
+ * deleteAdjustRequest — 員工取消（刪除）自己尚未審核的申請：補卡，或請假／休假單（C6）
  *
- * 用途：員工在「我的申請」頁面，對 audit='?' 的補卡申請整筆刪除（取消申請）。
+ * 用途：員工在「我的申請」頁面，對 audit='?' 的申請整筆刪除（取消申請）。
  *
- * 安全條件（白名單）：
+ * 安全條件（白名單，判斷在 _helpers.js ownPendingRequestError）：
  *   1. attendance.userId === session.user.userId
  *   2. attendance.audit === '?'（已核准 / 已退回都不可刪）
- *   3. attendance.adjustmentType === '補打卡'
+ *   3. attendance.adjustmentType === '補打卡' 或 '系統請假記錄'
+ *      （一般打卡、系統虛擬卡不可刪）
+ *
+ * 病假證明照片存在同一份 attendance doc 的 proofPhoto 欄位（見 submitLeave.js），
+ * 刪掉 doc 照片就一起清掉，沒有另外的 Storage 檔案要處理。
  *
  * 流程：
  *   1. verifySession
- *   2. 讀目標 doc，驗 ownership + audit + adjustmentType
- *   3. ref.delete()
- *   4. 呼叫 applyEventToMonthly 同步聚合（補卡少一筆 → 該日 reason 退回原狀）
+ *   2. transaction：讀目標 doc → 驗 ownership + audit + adjustmentType → delete
+ *      （C9：避免管理員剛核准、這邊又把已核准的紀錄刪掉）
+ *   3. 呼叫 applyEventToMonthly 同步聚合（少一筆 → 該日 reason 退回原狀）
  *
  * 前端：
  *   callApifetch({ action: 'deleteAdjustRequest', id })
@@ -25,7 +29,14 @@
 "use strict";
 
 const { onCall } = require("firebase-functions/v2/https");
-const { CORS_ORIGINS, db, COLLECTIONS, verifySession, isValidDocId } = require("./_helpers");
+const {
+  CORS_ORIGINS,
+  db,
+  COLLECTIONS,
+  verifySession,
+  isValidDocId,
+  ownPendingRequestError,
+} = require("./_helpers");
 const { applyEventToMonthly, invalidateMonthlyCacheForDate } = require("./_attendance");
 
 module.exports = onCall(
@@ -41,33 +52,22 @@ module.exports = onCall(
     if (!isValidDocId(id)) return { ok: false, code: "ERR_MISSING_ID", msg: "申請 id 格式不正確" };
 
     const ref = db.collection(COLLECTIONS.ATTENDANCE).doc(id);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return { ok: false, code: "ERR_NOT_FOUND", msg: "申請不存在" };
-    }
-    const data = snap.data();
-
-    if (data.userId !== session.user.userId) {
-      return { ok: false, code: "ERR_NO_PERMISSION", msg: "只能刪除自己的補卡申請" };
-    }
-    if (data.audit !== "?") {
-      return {
-        ok: false,
-        code: "ERR_ALREADY_REVIEWED",
-        msg: "此申請已審核（已核准或已退回），不能再刪除",
-      };
-    }
-    if (data.adjustmentType !== "補打卡") {
-      return {
-        ok: false,
-        code: "ERR_NOT_ADJUSTMENT",
-        msg: "僅能刪除 adjustmentType='補打卡' 的紀錄",
-      };
+    let data;
+    try {
+      data = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const d = snap.exists ? snap.data() : null;
+        const errCode = ownPendingRequestError(d, session.user.userId, { allowLeave: true });
+        if (errCode) throw { _code: errCode };
+        tx.delete(ref);
+        return d;
+      });
+    } catch (e) {
+      if (e && e._code) return { ok: false, code: e._code };
+      throw e;
     }
 
     const punchDate = data.timestamp?.toDate?.() || data.timestamp;
-
-    await ref.delete();
 
     if (punchDate) {
       invalidateMonthlyCacheForDate(punchDate, session.user.userId);
@@ -83,7 +83,7 @@ module.exports = onCall(
 
     console.log(
       `[adjust-delete] id=${id} user=${session.user.userId.slice(0, 8)} ` +
-        `ts=${punchDate?.toISOString?.()} type=${data.type}`
+        `ts=${punchDate?.toISOString?.()} type=${data.type} kind=${data.adjustmentType}`
     );
 
     return {

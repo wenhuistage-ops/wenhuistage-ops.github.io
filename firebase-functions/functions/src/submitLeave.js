@@ -25,6 +25,7 @@ const {
   verifySession,
   clampText,
   isReasonableAttendanceDate,
+  hasActiveLeave,
   notifyAdmins,
   normalizeLeaveKind,
   leaveGroupOf,
@@ -32,7 +33,11 @@ const {
   LINE_CHANNEL_ACCESS_TOKEN,
   CORS_ORIGINS,
 } = require("./_helpers");
-const { invalidateMonthlyCacheForDate, applyEventToMonthly } = require("./_attendance");
+const {
+  invalidateMonthlyCacheForDate,
+  applyEventToMonthly,
+  taipeiDayBounds,
+} = require("./_attendance");
 
 module.exports = onCall(
   {
@@ -124,7 +129,23 @@ module.exports = onCall(
       docData.hasProof = true;
     }
 
-    const ref = await db.collection(COLLECTIONS.ATTENDANCE).add(docData);
+    // C1：同一天已有「待審或已核准」的假單就拒絕（已退回的可以重送）。
+    // 檢查與寫入包在 transaction：連點兩次送出也只會成功一筆。
+    // 查詢用既有的 (userId, timestamp) 複合索引，不需要新索引。
+    const { dayStart, dayEnd } = taipeiDayBounds(punchDate);
+    const dayQuery = db
+      .collection(COLLECTIONS.ATTENDANCE)
+      .where("userId", "==", user.userId)
+      .where("timestamp", ">=", dayStart)
+      .where("timestamp", "<", dayEnd);
+    const ref = db.collection(COLLECTIONS.ATTENDANCE).doc();
+    const created = await db.runTransaction(async (tx) => {
+      const daySnap = await tx.get(dayQuery);
+      if (hasActiveLeave(daySnap.docs.map((doc) => doc.data()))) return false;
+      tx.set(ref, docData);
+      return true;
+    });
+    if (!created) return { ok: false, code: "ERR_LEAVE_DUPLICATE" };
     invalidateMonthlyCacheForDate(punchDate, user.userId);
 
     // Phase 1 shadow write：同步聚合 attendanceMonthly（請假日所在月）
@@ -137,7 +158,7 @@ module.exports = onCall(
       );
     }
 
-    // 異步通知管理員（fire-and-forget，不 await）
+    // C8：通知管理員要等它送完再回應（不 await 會漏送）；失敗只記 log，不影響申請結果
     const notifMsg =
       `📋 新${typeText}申請\n` +
       `👤 申請人：${user.name || ""}\n` +
@@ -147,9 +168,13 @@ module.exports = onCall(
       (proofPhoto ? `📎 已附證明照片\n` : "") +
       // U-L11：原本是 UTC 的 toISOString()，管理員看到的申請時間少 8 小時
       `🕒 申請時間：${formatTaipei(applicationTime)}`;
-    notifyAdmins(notifMsg, LINE_CHANNEL_ACCESS_TOKEN.value()).catch((err) =>
-      console.error("submitLeave notifyAdmins 失敗:", err)
-    );
+    try {
+      await notifyAdmins(notifMsg, LINE_CHANNEL_ACCESS_TOKEN.value(), {
+        excludeUserId: user.userId, // 申請人自己是管理員時不通知自己（不能自審，B-L7）
+      });
+    } catch (err) {
+      console.error("submitLeave notifyAdmins 失敗:", err?.message);
+    }
 
     return {
       ok: true,

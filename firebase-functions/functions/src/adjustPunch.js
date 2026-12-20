@@ -15,6 +15,7 @@ const {
   formatMakeupNote,
   validateCoordinates,
   isReasonableAttendanceDate,
+  checkMakeupTime,
   notifyAdmins,
   LINE_CHANNEL_ACCESS_TOKEN,
   CORS_ORIGINS,
@@ -51,6 +52,9 @@ module.exports = onCall(
     if (!isReasonableAttendanceDate(punchDate)) {
       return { ok: false, code: "ERR_INVALID_DATETIME" };
     }
+    // C2：補卡時間不可晚於現在（容許 5 分鐘）、不可早於 45 天前（與前端同規則）
+    const timeErr = checkMakeupTime(punchDate);
+    if (timeErr) return { ok: false, ...timeErr };
 
     // 補打卡座標僅供記錄（不做地理圍欄），但仍須驗證避免 NaN/Infinity 汙染紀錄
     let vLat = null;
@@ -98,20 +102,25 @@ module.exports = onCall(
     }
 
     // 通知管理員：Flex 卡片，可直接在 LINE 上按核准 / 退回（lineWebhook 處理）
-    notifyAdmins(
-      buildAdjustReviewCard({
-        id: docRef.id,
-        name: user.name || "",
-        dept: user.dept || "",
-        type,
-        punchDate,
-        applicationTime,
-        reason: makeupReasonLabel(reasonCode),
-        note: note ? clampText(note) : "",
-      }),
-      LINE_CHANNEL_ACCESS_TOKEN.value(),
-      { excludeUserId: user.userId } // 管理員自己的申請不能自己審（B-L7），不發給他
-    ).catch((err) => console.error("adjustPunch notifyAdmins 失敗:", err));
+    // C8：等它送完再回應（不 await 會漏送）；失敗只記 log，不影響申請結果
+    try {
+      await notifyAdmins(
+        buildAdjustReviewCard({
+          id: docRef.id,
+          name: user.name || "",
+          dept: user.dept || "",
+          type,
+          punchDate,
+          applicationTime,
+          reason: makeupReasonLabel(reasonCode),
+          note: note ? clampText(note) : "",
+        }),
+        LINE_CHANNEL_ACCESS_TOKEN.value(),
+        { excludeUserId: user.userId } // 管理員自己的申請不能自己審（B-L7），不發給他
+      );
+    } catch (err) {
+      console.error("adjustPunch notifyAdmins 失敗:", err?.message);
+    }
 
     return { ok: true, code: "ADJUST_PUNCH_SUCCESS", params: { type: type || "" } };
   }

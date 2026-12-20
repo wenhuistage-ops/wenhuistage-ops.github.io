@@ -7,10 +7,18 @@
  * - 每筆需有 name 字串、start/end 為 'HH:MM' 格式
  * - end 必須晚於 start（同一天內）
  * - 最多 10 筆，避免亂塞
+ * - 時段之間不可重疊（C3；頭尾相接可以）→ ERR_BREAK_OVERLAP，params 帶出是哪兩段
  */
 
 const { onCall } = require("firebase-functions/v2/https");
-const { CORS_ORIGINS, admin, db, verifyAdmin, clampText } = require("./_helpers");
+const {
+  CORS_ORIGINS,
+  admin,
+  db,
+  verifyAdmin,
+  clampText,
+  findBreakOverlap,
+} = require("./_helpers");
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -55,6 +63,12 @@ module.exports = onCall(
         return { ok: false, code: "ERR_BREAK_TIME_ORDER", msg: "end must be later than start" };
       }
       cleaned.push({ name, start, end });
+    }
+
+    // C3：重疊的休息時段會被重複扣工時，直接拒絕並指出是哪兩段
+    const overlap = findBreakOverlap(cleaned);
+    if (overlap) {
+      return { ok: false, code: "ERR_BREAK_OVERLAP", params: overlap };
     }
 
     await db.collection("settings").doc("breakTimes").set(

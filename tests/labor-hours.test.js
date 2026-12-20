@@ -722,3 +722,71 @@ describe('逐年法定數字（基本工資 / 勞保費率 / 分級表依薪資�
     expect(backend).toEqual(frontend);
   });
 });
+
+// ===== 管理員薪資結算共用函式（Excel 匯出與 KPI 估算共用，B7 / B8）=====
+describe('fillMonthDays / payrollDeductionUnits / calcMonthlyPayroll', () => {
+  const { fillMonthDays, payrollDeductionUnits, calcMonthlyPayroll } = require('../js/labor-hours.js');
+  const days = fillMonthDays([], 2026, 11, []);   // 2026-12，整月沒有任何打卡
+  const sum = aggregateMonthLaborStats(days);
+  const emp = { salaryType: 'monthly', monthlySalary: 36000, nationality: 'TW' };
+
+  test('fillMonthDays 補成整月，且保留已有的日子', () => {
+    expect(days).toHaveLength(31);
+    expect(days[0].date).toBe('2026-12-01');
+    expect(days[30].date).toBe('2026-12-31');
+    const kept = { date: '2026-12-15', record: [], marker: 1 };
+    expect(fillMonthDays([kept], 2026, 11, []).find((d) => d.date === '2026-12-15').marker).toBe(1);
+  });
+
+  test('還沒到的日子、今天，不算曠職；過去的平日才算', () => {
+    const wed = days[14];   // 2026-12-15（二），平日、無紀錄
+    expect(payrollDeductionUnits(wed, { todayKey: '2026-12-15' })).toBe(0);   // 今天
+    expect(payrollDeductionUnits(wed, { todayKey: '2026-12-10' })).toBe(0);   // 未來
+    expect(payrollDeductionUnits(wed, { todayKey: '2026-12-16' })).toBe(1);   // 已過
+    expect(payrollDeductionUnits(days[11], { todayKey: '2027-01-01' })).toBe(0);   // 週六
+  });
+
+  test('到職前、離職後不算曠職', () => {
+    const d = days[14];
+    expect(payrollDeductionUnits(d, { todayKey: '2027-01-01', joinKey: '2026-12-21' })).toBe(0);
+    expect(payrollDeductionUnits(d, { todayKey: '2027-01-01', resignKey: '2026-12-10' })).toBe(0);
+  });
+
+  test('月初看當月：月薪 36000 不會被未來的日子扣成只剩幾千', () => {
+    const r = calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2026-12-01' });
+    expect(r.grossTotal).toBe(36000);
+    expect(r.absenceDeductDays).toBe(0);
+    expect(r.netPay).toBe(36000);
+  });
+
+  test('整月過完都沒打卡：23 個平日全算曠職（每日 月薪/30）', () => {
+    const r = calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2027-01-01' });
+    expect(r.absenceDeductDays).toBe(23);
+    expect(r.absenceDed).toBe(27600);
+    expect(r.netPay).toBe(8400);
+  });
+
+  test('月中到職 / 離職：在職期間外的平日列為 notEmployedWorkdays，不扣曠職', () => {
+    const joined = calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2027-01-01', joinKey: '2026-12-21' });
+    expect(joined.absenceDeductDays).toBe(9);
+    expect(joined.notEmployedWorkdays).toBe(14);
+    const left = calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2027-01-01', resignKey: '2026-12-10' });
+    expect(left.absenceDeductDays).toBe(8);
+    expect(left.notEmployedWorkdays).toBe(15);
+  });
+});
+
+describe('findBreakTimeProblem（休息時段檢查，與後端 setBreakTimes 同規則）', () => {
+  const { findBreakTimeProblem } = require('../js/labor-hours.js');
+  test('正常、頭尾相接都不算問題', () => {
+    expect(findBreakTimeProblem([])).toBeNull();
+    expect(findBreakTimeProblem([{ start: '12:00', end: '13:00' }, { start: '13:00', end: '13:30' }])).toBeNull();
+  });
+  test('缺時間、結束早於開始、重疊都指出是哪一列', () => {
+    expect(findBreakTimeProblem([{ start: '12:00', end: '' }])).toEqual({ code: 'MISSING', index: 0 });
+    expect(findBreakTimeProblem([{ start: '12:00', end: '13:00' }, { start: '15:00', end: '14:00' }]))
+      .toEqual({ code: 'END_BEFORE_START', index: 1 });
+    expect(findBreakTimeProblem([{ start: '12:00', end: '13:00' }, { start: '12:30', end: '13:30' }]))
+      .toEqual({ code: 'OVERLAP', index: 1, other: 0 });
+  });
+});

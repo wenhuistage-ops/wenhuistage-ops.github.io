@@ -38,6 +38,7 @@ const {
   isValidPunchType,
   isValidDocId,
   isReasonableAttendanceDate,
+  checkMakeupTime,
   validateCoordinates,
   LINE_CHANNEL_ACCESS_TOKEN,
   CORS_ORIGINS,
@@ -88,6 +89,9 @@ module.exports = onCall(
     if (!isReasonableAttendanceDate(punchDate)) {
       return { ok: false, code: "ERR_INVALID_DATETIME" };
     }
+    // C2：代補卡也不可補未來的時間（容許 5 分鐘）；管理員不受 45 天下限限制
+    const timeErr = checkMakeupTime(punchDate, { isAdmin: true });
+    if (timeErr) return { ok: false, ...timeErr };
 
     // B-M5：座標僅供記錄（代補卡不做地理圍欄），但仍須擋 NaN / Infinity
     let vLat = null;
@@ -160,9 +164,14 @@ module.exports = onCall(
       `📝 類型：${type}\n` +
       `📅 補卡時間：${formatTaipei(punchDate)}` +
       (safeNote ? `\n📋 備註：${safeNote}` : "");
-    notifyAdmins(notifMsg, LINE_CHANNEL_ACCESS_TOKEN.value(), {
-      excludeUserId: adminUserId,
-    }).catch((err) => console.error("adjustPunchAsAdmin notifyAdmins 失敗:", err));
+    // C8：等它送完再回應（不 await 會漏送）；失敗只記 log，不影響代補結果
+    try {
+      await notifyAdmins(notifMsg, LINE_CHANNEL_ACCESS_TOKEN.value(), {
+        excludeUserId: adminUserId,
+      });
+    } catch (err) {
+      console.error("adjustPunchAsAdmin notifyAdmins 失敗:", err?.message);
+    }
 
     console.log(
       `[admin-action] adjustPunchAsAdmin admin=${adminUserId} target=${targetUserId} ` +

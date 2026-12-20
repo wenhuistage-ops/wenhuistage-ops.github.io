@@ -543,8 +543,166 @@ function calcEmployeeDeductions(insuredSalary, pensionRate = 0, opts = {}) {
     return { labor, health, pension, total: labor + health + pension };
 }
 
+// ============================================================
+// 月薪資結算（詳細薪資 Excel 與管理員 KPI 估算共用，兩邊數字必須一致）
+// ============================================================
+
+/**
+ * 把只含「有紀錄的日子」的清單補成整月：缺的日子補空 stub（laborStats 全 0、kind 正確）。
+ * @param {Array} days       已 enrich 的 dailyStatus
+ * @param {number} year
+ * @param {number} month     0-indexed
+ * @param {Array} breakTimes
+ * @returns {Array} 整月每一天各一筆
+ */
+function fillMonthDays(days, year, month, breakTimes) {
+    const pad = (n) => String(n).padStart(2, '0');
+    const byDate = new Map();
+    (days || []).forEach((d) => { if (d && d.date) byDate.set(d.date, d); });
+    const out = [];
+    for (let d = new Date(year, month, 1); d.getMonth() === month; d.setDate(d.getDate() + 1)) {
+        const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        out.push(byDate.get(key) || enrichDayWithLaborStats({ date: key, record: [] }, breakTimes));
+    }
+    return out;
+}
+
+/**
+ * 薪資結算用的「當日倒扣單位」：在 leaveDeductionUnits 之上加兩條界線
+ *   - 不在職的日子（到職前 / 離職後）不扣
+ *   - 曠職（沒有核准假單）只算「今天以前」；還沒到的日子不是曠職
+ * 已核准的請假不看今天（假單核准了就會扣）。
+ *
+ * @param {Object} day
+ * @param {{todayKey?:string, joinKey?:string, resignKey?:string}} [range] 皆為 'YYYY-MM-DD'
+ * @returns {number} 0 / 0.5 / 1
+ */
+function payrollDeductionUnits(day, range = {}) {
+    const key = String((day && day.date) || '');
+    if (range.joinKey && key < range.joinKey) return 0;
+    if (range.resignKey && key > range.resignKey) return 0;
+    const units = leaveDeductionUnits(day);
+    if (!units) return 0;
+    const hasApprovedLeave = ((day && day.record) || []).some(
+        (rr) => rr.adjustmentType === '系統請假記錄' && rr.audit === 'v');
+    if (!hasApprovedLeave && range.todayKey && key >= range.todayKey) return 0;
+    return units;
+}
+
+/**
+ * 一個員工一個月的薪資結算（純函式）。
+ *
+ * @param {Object} employee  員工薪資設定（salaryType / monthlySalary / hourlyRate / laborInsuranceGrade …）
+ * @param {Object} sum       aggregateMonthLaborStats 的結果
+ * @param {Array}  fullDays  fillMonthDays 的結果（整月每日，含 laborStats）
+ * @param {{year:number, todayKey?:string, joinKey?:string, resignKey?:string}} opts
+ *        year = 薪資所屬年度（決定勞保費率與分級表）
+ * @returns {Object} 各項金額；grossTotal = 應發、totalDed = 應扣合計、netPay = 實領
+ */
+function calcMonthlyPayroll(employee, sum, fullDays, opts = {}) {
+    const emp = employee || {};
+    const s = sum || {};
+    const year = opts.year;
+    const R = LABOR_CONSTANTS.OT_RATE;
+    const r2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+
+    const salaryType = emp.salaryType || 'monthly';
+    const monthlySalary = Number(emp.monthlySalary || 0);
+    const hourlyRate = salaryType === 'hourly' ? Number(emp.hourlyRate || 0) : monthlyToHourly(monthlySalary);
+
+    const otRates = {
+        plain1: r2(hourlyRate * R.WORKDAY_1), plain2: r2(hourlyRate * R.WORKDAY_2),
+        rest1: r2(hourlyRate * R.REST_1), rest2: r2(hourlyRate * R.REST_2), rest3: r2(hourlyRate * R.REST_3),
+        regular: r2(hourlyRate * R.REGULAR),
+        public1: r2(hourlyRate * R.PUBLIC_1), public2: r2(hourlyRate * R.PUBLIC_2),
+    };
+    const pay = {
+        ot1: r2((s.ot1 || 0) * otRates.plain1),
+        ot2: r2((s.ot2 || 0) * otRates.plain2),
+        rest_ot1: r2((s.rest_ot1 || 0) * otRates.rest1),
+        rest_ot2: r2((s.rest_ot2 || 0) * otRates.rest2),
+        rest_ot3: r2((s.rest_ot3 || 0) * otRates.rest3),
+        regular_ot: r2((s.regular_ot || 0) * hourlyRate * R.REGULAR),
+        public_ot1: r2((s.public_ot1 || 0) * otRates.public1),
+        public_ot2: r2((s.public_ot2 || 0) * otRates.public2),
+    };
+    const otTotal = Object.values(pay).reduce((a, b) => a + b, 0);
+
+    const regularDays = Math.round((s.regular_base || 0) / 8);
+    const publicDays = Math.round((s.public_base || 0) / 8);
+    const regularBasePay = (s.regular_base || 0) * hourlyRate;
+    const regularCompPay = (s.regular_comp || 0) * hourlyRate;
+    const publicBasePay = (s.public_base || 0) * hourlyRate;
+    // 應發本薪（月薪制：固定月薪；時薪制：normal 段 × 時薪）
+    const basePay = salaryType === 'monthly' ? monthlySalary : Math.round((s.normal || 0) * hourlyRate);
+    const grossTotal = Math.round(basePay + regularBasePay + regularCompPay + publicBasePay + otTotal);
+
+    // 扣繳：customInsuredSalary > 0 時覆寫分級表；分級表與費率依「薪資所屬年度」
+    const customInsured = Number(emp.customInsuredSalary || 0);
+    const insuredSalary = customInsured > 0 ? customInsured : insuredSalaryForGrade(emp.laborInsuranceGrade, year);
+    const pensionRate = emp.hasLaborPension !== false ? Number(emp.laborPensionRate || 0) : 0;
+    const nationality = emp.nationality === 'foreign' ? 'foreign' : 'taiwanese';
+    const ded = insuredSalary > 0
+        ? calcEmployeeDeductions(insuredSalary, pensionRate, { nationality, year })
+        : { labor: 0, health: 0, pension: 0, total: 0 };
+    const housingDed = Math.max(0, Number(emp.housingExpense || 0));
+    const incomeTaxRate = Math.max(0, Math.min(30, Number(emp.incomeTaxRate || 0)));
+
+    // 缺勤 / 請假倒扣（僅月薪制；日薪 = 月薪 ÷ 30）
+    const range = { todayKey: opts.todayKey, joinKey: opts.joinKey, resignKey: opts.resignKey };
+    const absenceDeductDays = salaryType === 'monthly'
+        ? r2((fullDays || []).reduce((acc, day) => acc + payrollDeductionUnits(day, range), 0))
+        : 0;
+    const absenceDed = Math.round(monthlySalary / LABOR_CONSTANTS.MONTHLY_DAYS * absenceDeductDays);
+    // 不在職的平日天數（只供提醒：月中到職 / 離職的本薪沒有按比例折算）
+    const notEmployedWorkdays = (fullDays || []).filter((day) => {
+        const key = String((day && day.date) || '');
+        const out = (range.joinKey && key < range.joinKey) || (range.resignKey && key > range.resignKey);
+        return out && day.laborStats && day.laborStats.kind === 'workday';
+    }).length;
+
+    // 所得稅：基數為「應發總額 − 缺勤倒扣」，夾在 0 以上
+    const taxableIncome = Math.max(0, grossTotal - absenceDed);
+    const incomeTaxDed = Math.round(taxableIncome * (incomeTaxRate / 100));
+    const totalDed = ded.total + housingDed + incomeTaxDed + absenceDed;
+    const netPay = grossTotal - totalDed;
+
+    return {
+        salaryType, monthlySalary, hourlyRate, otRates, pay, otTotal,
+        regularDays, publicDays, regularBasePay, regularCompPay, publicBasePay,
+        basePay, grossTotal, insuredSalary, pensionRate, ded, housingDed, incomeTaxRate,
+        absenceDeductDays, absenceDed, notEmployedWorkdays,
+        taxableIncome, incomeTaxDed, totalDed, netPay,
+    };
+}
+
+/**
+ * 檢查休息時段清單：結束要晚於開始、彼此不可重疊。
+ * @param {Array<{name,start,end}>} breaks
+ * @returns {null|{code:'MISSING'|'END_BEFORE_START'|'OVERLAP', index:number, other?:number}}
+ *          第一個問題（index / other 為 0-based 列號）；沒問題回 null
+ */
+function findBreakTimeProblem(breaks) {
+    const list = breaks || [];
+    const mins = list.map((b) => ({ s: _toMinutes(b && b.start), e: _toMinutes(b && b.end) }));
+    for (let i = 0; i < mins.length; i++) {
+        if (mins[i].s == null || mins[i].e == null) return { code: 'MISSING', index: i };
+        if (mins[i].e <= mins[i].s) return { code: 'END_BEFORE_START', index: i };
+    }
+    for (let i = 0; i < mins.length; i++) {
+        for (let j = 0; j < i; j++) {
+            if (mins[i].s < mins[j].e && mins[j].s < mins[i].e) return { code: 'OVERLAP', index: i, other: j };
+        }
+    }
+    return null;
+}
+
 // 暴露給瀏覽器全域
 if (typeof window !== 'undefined') {
+    window.fillMonthDays = fillMonthDays;
+    window.payrollDeductionUnits = payrollDeductionUnits;
+    window.calcMonthlyPayroll = calcMonthlyPayroll;
+    window.findBreakTimeProblem = findBreakTimeProblem;
     window.calcWorkHours = calcWorkHours;
     window.calcWorkHoursFromShifts = calcWorkHoursFromShifts;
     window.estimateShiftStart = estimateShiftStart;
@@ -587,5 +745,9 @@ if (typeof module !== 'undefined' && module.exports) {
         insuredSalaryForGrade,
         gradeCodeForSalary,
         LABOR_CONSTANTS,
+        fillMonthDays,
+        payrollDeductionUnits,
+        calcMonthlyPayroll,
+        findBreakTimeProblem,
     };
 }

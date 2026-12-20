@@ -77,6 +77,11 @@ async function renderCalendar(date, isrefresh = false) {
     // 生成 monthKey
     const monthkey = year + "-" + String(month + 1).padStart(2, "0");
 
+    // A26：標題先換成目標月份，不要等資料載完（慢網路時按了 ► 標題不動，像沒反應）
+    if (monthTitle) {
+        monthTitle.textContent = t("MONTH_YEAR_TEMPLATE", { year: year, month: month + 1 });
+    }
+
     // 本次請求的序號；回應處理前先確認自己還是最新的那一個
     const mySeq = ++_calendarRequestSeq;
     const isStale = () => mySeq !== _calendarRequestSeq;
@@ -380,12 +385,11 @@ function renderCalendarWithData(year, month, today, records, calendarGrid, month
             // dailyStatus.isHoliday 作為退路（若 holidays-client 還沒 ready）
             if (!isHolidayDay) isHolidayDay = record.isHoliday || false;
 
-            // 設定背景顏色 (根據打卡狀態)
+            // 設定背景顏色 (根據打卡狀態)；顏色與 renderCalendarLegend 的圖例一一對應
             switch (reason) {
                 case "STATUS_PUNCH_IN_MISSING":
-                    dateClass = 'abnormal-day';
-                    break;
                 case "STATUS_PUNCH_OUT_MISSING":
+                case "STATUS_BOTH_MISSING":
                     dateClass = 'abnormal-day';
                     break;
                 case "STATUS_PUNCH_NORMAL":
@@ -432,18 +436,21 @@ function renderCalendarWithData(year, month, today, records, calendarGrid, month
         const isFuture = (typeof isFutureDateKey === 'function')
             ? isFutureDateKey(dateKey, today)
             : cellDate > today;
+        // A11：員工月曆的未來日期可以點（預先請假）；管理員月曆維持不可點
+        const futureClickable = isFuture && !isForAdmin;
         if (isToday) {
             dayCell.classList.add('today');
         } else if (isFuture) {
-            dayCell.classList.add('future-day');
-            dayCell.style.pointerEvents = 'none'; // 未來日期不可點擊
+            // 未來日期已經有假單（審核中／已核准）就照假單上色，否則灰底
+            dayCell.classList.add(/^(leave|vacation)-/.test(dateClass) ? dateClass : 'future-day');
+            if (!futureClickable) dayCell.style.pointerEvents = 'none'; // 未來日期不可點擊
         } else {
             dayCell.classList.add(dateClass);
         }
 
         // U-L3：日期格原本是純 div + click 委派，鍵盤與讀屏完全操作不到。
-        // 可點的日子補上 button 語意與 tab 焦點（未來日期不可點 → 不進 tab 序）
-        if (!isFuture) {
+        // 可點的日子補上 button 語意與 tab 焦點（不可點的未來日期不進 tab 序）
+        if (!isFuture || futureClickable) {
             dayCell.setAttribute('role', 'button');
             dayCell.setAttribute('tabindex', '0');
             const holidayName = dayCell.title || '';
@@ -501,13 +508,21 @@ function renderCalendarWithData(year, month, today, records, calendarGrid, month
         const future = (typeof isFutureDateKey === 'function')
             ? isFutureDateKey(dateStr, today)
             : false;
-        if (future) return;
+        // A11：員工月曆的未來日期可點（明細只給請假鈕）；管理員月曆不行
+        if (future && isForAdmin) return;
 
         // 判斷是否為管理員日曆
         if (isForAdmin && adminSelectedUserId) {
             renderAdminDailyRecords(dateStr, adminSelectedUserId);
         } else if (!isForAdmin) {
-            renderDailyRecords(dateStr);
+            // A10：明細卡在週工時圖下面，點了日期要把它捲進畫面，否則像沒反應。
+            // 卡片要等資料載完才顯示，所以等 renderDailyRecords 完成再捲。
+            Promise.resolve(renderDailyRecords(dateStr)).catch(() => {}).then(() => {
+                const detailCard = document.getElementById('daily-records-card');
+                if (detailCard && detailCard.offsetParent && typeof detailCard.scrollIntoView === 'function') {
+                    detailCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }
+            });
         }
 
         // 同步渲染週工時長條圖
@@ -565,6 +580,21 @@ function renderCalendarWithData(year, month, today, records, calendarGrid, month
     calendarGrid.parentNode.appendChild(totalRow);
     renderTranslations(totalRow); // 如果有翻譯需求，渲染翻譯
 
+    // 員工月曆：空月份提示（A26）與顏色圖例（A10）。管理員月曆由 admin.js 自己呼叫 renderCalendarLegend。
+    if (!isForAdmin) {
+        const parent = calendarGrid.parentNode;
+        parent.querySelectorAll('.calendar-empty-note').forEach((el) => el.remove());
+        const hasMonthRecords = records.some((r) => r.date.startsWith(currentMonthKey));
+        if (!hasMonthRecords) {
+            const note = document.createElement('p');
+            note.className = 'calendar-empty-note text-center text-sm text-gray-500 dark:text-gray-400 mt-2';
+            note.setAttribute('data-i18n', 'TABLE_NO_DATA');
+            note.textContent = tOr('TABLE_NO_DATA', '本月無打卡紀錄');
+            parent.insertBefore(note, totalRow);
+        }
+        renderCalendarLegend(parent);
+    }
+
     // 預設渲染週工時長條圖：若所在月為當月則 default 為今天，否則該月最後有資料的一天
     if (typeof renderWeeklyChart === 'function') {
         const chartCard = isForAdmin
@@ -601,6 +631,46 @@ function renderCalendarWithData(year, month, today, records, calendarGrid, month
             chartCard._weeklyChartSelectListener = listener;
         }
     }
+}
+
+/**
+ * A10：月曆顏色圖例（員工月曆與管理員月曆共用）。
+ * 會先移除 containerEl 內既有的圖例再重畫，所以每次重畫月曆都可以直接呼叫。
+ * 色塊直接套用日期格的 class（.day-cell.xxx），圖例與格子顏色永遠一致。
+ * @param {HTMLElement} containerEl 圖例要加在哪個容器的最後面（通常是月曆格線的父層）
+ */
+function renderCalendarLegend(containerEl) {
+    if (!containerEl) return;
+    containerEl.querySelectorAll('.calendar-legend').forEach((el) => el.remove());
+    // [色塊 class, i18n key, 中文後備, 色塊內文字]
+    const items = [
+        ['today', 'CAL_LEGEND_TODAY', '今天'],
+        ['day-off', 'STATUS_PUNCH_NORMAL', '打卡正常'],
+        ['abnormal-day', 'CAL_LEGEND_MISSING', '缺卡'],
+        ['pending-virtual', 'STATUS_REPAIR_PENDING', '補卡(審核中)'],
+        ['approved-virtual', 'STATUS_REPAIR_APPROVED', '補卡通過'],
+        ['leave-pending', 'STATUS_LEAVE_PENDING', '請假(審核中)'],
+        ['leave-approved', 'STATUS_LEAVE_APPROVED', '請假已批准'],
+        ['normal-day holiday-text', 'CAL_LEGEND_HOLIDAY', '假日', '1'],
+        ['normal-day has-virtual', 'BADGE_SOURCE_VIRTUAL', '虛擬卡'],
+    ];
+    const legend = document.createElement('div');
+    legend.className = 'calendar-legend';
+    items.forEach(([cls, key, zh, text]) => {
+        const item = document.createElement('span');
+        item.className = 'calendar-legend-item';
+        const swatch = document.createElement('span');
+        swatch.className = `day-cell calendar-legend-swatch ${cls}`;
+        swatch.setAttribute('aria-hidden', 'true');
+        if (text) swatch.textContent = text;
+        const label = document.createElement('span');
+        label.setAttribute('data-i18n', key);
+        label.textContent = tOr(key, zh);
+        item.appendChild(swatch);
+        item.appendChild(label);
+        legend.appendChild(item);
+    });
+    containerEl.appendChild(legend);
 }
 
 // 共用 helper：在指定 title 元素之後插入「假日類型」badge
@@ -658,6 +728,8 @@ async function renderDailyRecords(dateKey) {
     });
     renderDayKindBadge(dailyRecordsTitle, dateKey);
 
+    // A2：記住目前顯示的是哪一天，送出補卡／請假後 make-up.js 會用它重畫這張卡
+    dailyRecordsCard.dataset.date = dateKey;
     dailyRecordsCard.style.display = 'block';
     dailyRecordsList.replaceChildren();
     dailyRecordsEmpty.style.display = 'none';
@@ -727,18 +799,29 @@ async function renderDailyRecords(dateKey) {
                     li.className = 'p-3 rounded-lg';
 
                     // 🌟 檢查是否為請假/休假記錄
-                    if (r.note === "系統請假記錄") {
-                        // 請假/休假特殊處理：不顯示時間，只顯示申請狀態
-                        const isApproved = r.audit === "v";
+                    // A5：後端把標記放在 adjustmentType（舊資料在 note），兩個都認
+                    if (_isLeaveRecord(r)) {
+                        // 請假/休假特殊處理：不顯示時間，顯示假別與審核狀態
                         // '請假'/'休假' 已是語系檔 key，t() 會翻成使用者語言
                         const leaveType = t(r.type || "請假");
-                        const statusText = t(isApproved ? "STATUS_APPROVED" : "STATUS_PENDING");
+                        // A14：假別（病假／年假…）後端存中文，顯示時翻成使用者語言
+                        const kindRaw = (r.location && r.location !== r.type) ? r.location : '';
+                        const kindText = kindRaw
+                            ? ((typeof leaveKindLabel === 'function') ? leaveKindLabel(kindRaw) : kindRaw)
+                            : '';
+                        const statusKey = r.audit === 'v' ? 'STATUS_APPROVED'
+                            : (r.audit === 'x' ? 'STATUS_REJECTED' : 'STATUS_PENDING');
+                        const statusCls = r.audit === 'v' ? 'text-green-700 dark:text-green-300'
+                            : (r.audit === 'x' ? 'text-red-700 dark:text-red-300' : 'text-amber-700 dark:text-amber-300');
+                        const userNote = (r.note && r.note !== '系統請假記錄') ? r.note : '';
 
-                        li.classList.add('bg-orange-50', 'dark:bg-orange-700'); // 請假/休假顏色（橙色系）
-                        // ✅ XSS防護：使用 DOMPurify 淨化 HTML
+                        li.classList.add('bg-orange-50', 'dark:bg-orange-900/40'); // 請假/休假顏色（橙色系）
+                        // ✅ XSS防護：使用者輸入先 escapeHtml，再過 DOMPurify
                         const leaveHtml = `
-                        <p class="font-medium text-gray-800 dark:text-white">${leaveType} - <span style="color: ${isApproved ? 'green' : 'orange'}; font-weight: bold;">${statusText}</span></p>
-                        <p class="text-sm text-gray-500 dark:text-gray-400">${t('LEAVE_REQUEST_RECORD')}</p>
+                        <p class="font-medium text-gray-800 dark:text-white">${escapeHtml(leaveType)}${kindText ? '・' + escapeHtml(kindText) : ''}
+                            <span class="ml-1 font-bold ${statusCls}">${escapeHtml(t(statusKey))}</span></p>
+                        <p class="text-sm text-gray-500 dark:text-gray-400">${escapeHtml(t('LEAVE_REQUEST_RECORD'))}</p>
+                        ${userNote ? `<p class="text-sm text-gray-500 dark:text-gray-400 break-words"><span data-i18n="RECORD_NOTE_PREFIX">備註：</span>${escapeHtml(userNote)}</p>` : ''}
                     `;
                         li.innerHTML = DOMPurify.sanitize(leaveHtml);
                     } else {
@@ -816,7 +899,9 @@ async function renderDailyRecords(dateKey) {
         // 2026-05-14：員工月曆點某天 → 詳情卡末尾加「+ 補打卡」按鈕
         // 允許員工針對非異常日（譬如雙班、午休下班、特殊加班）主動補卡
         // class 'adjust-btn' 跟既有 make-up.js handler 相容（事件委派接管）
-        _appendMakeupButtonToDailyCard(dailyRecordsList.parentNode, dateKey);
+        const dayPunches = dailyRecords.reduce(
+            (all, d) => all.concat(Array.isArray(d.record) ? d.record : []), []);
+        _appendMakeupButtonToDailyCard(dailyRecordsList.parentNode, dateKey, dayPunches);
 
         dailyRecordsCard.style.display = 'block';
     }
@@ -873,34 +958,42 @@ if (typeof window !== 'undefined') {
     window.recordSourceBadgeHtml = recordSourceBadgeHtml;
 }
 
+/** 這筆紀錄是不是請假／休假單（後端標在 adjustmentType，舊資料標在 note） */
+function _isLeaveRecord(r) {
+    return !!r && (r.adjustmentType === '系統請假記錄' || r.note === '系統請假記錄');
+}
+
 /**
- * 在「某日詳情卡」末尾附加「+ 補打卡」按鈕（員工側 + admin 側共用）
+ * 在「某日詳情卡」末尾附加操作按鈕：「+ 補打卡」與「請假」
  *
- * 顯示條件：dateKey 不可未來日（make-up.js 內部還會做當月驗證）
+ * 顯示規則：
+ *   - 未來日期：只給「請假」（A11，預先請假；補打卡不能補未來）
+ *   - 該日已有待審或已核准的假單：不給「請假」（A2，避免重複送；後端另外也會擋）
+ *   - 該日假單已核准：也不給「補打卡」（已核准請假日不計工時）
+ *   - A16：請假與休假合成一顆「請假」，假別在表單裡選
  *
  * @param {HTMLElement} container 詳情卡父節點（按鈕會 append 進去）
  * @param {string} dateKey 'YYYY-MM-DD'
+ * @param {Array<object>} [dayRecords] 該日的打卡／假單紀錄（沒給就當作沒有假單）
  */
-function _appendMakeupButtonToDailyCard(container, dateKey) {
+function _appendMakeupButtonToDailyCard(container, dateKey, dayRecords) {
     if (!container || !dateKey) return;
     // 移除舊按鈕群組（避免重複）
     const old = container.querySelector('.calendar-action-group');
     if (old) old.remove();
 
-    // 不允許補未來
-    try {
-        const [y, m, d] = dateKey.split('-').map(Number);
-        const cellDate = new Date(y, m - 1, d);
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        if (cellDate > today) return;
-    } catch (_) { /* 解析失敗也直接 append */ }
+    const isFuture = (typeof isFutureDateKey === 'function') ? isFutureDateKey(dateKey) : false;
+    const leaveRecs = (Array.isArray(dayRecords) ? dayRecords : []).filter(_isLeaveRecord);
+    const hasApprovedLeave = leaveRecs.some((r) => r.audit === 'v');
+    const hasActiveLeave = hasApprovedLeave || leaveRecs.some((r) => r.audit === '?');
+    const showMakeup = !isFuture && !hasApprovedLeave;
+    const showLeave = !hasActiveLeave;
+    if (!showMakeup && !showLeave) return;
 
-    // 2026-06-10：月曆詳情卡末尾的三個操作按鈕（補打卡 / 請假 / 休假）
-    // 都帶 class 'from-calendar' → make-up.js 偵測後渲染進獨立 modal（而非儀表板表單）
-    // reason 給 STATUS_BOTH_MISSING → 補打卡走「全日」UI；請假/休假不看 reason
+    // 按鈕都帶 class 'from-calendar'；make-up.js 以事件委派接手，表單開在獨立彈窗
+    // reason 給 STATUS_BOTH_MISSING → 補打卡走「全日」UI；請假不看 reason
     const group = document.createElement('div');
-    group.className = 'calendar-action-group grid grid-cols-3 gap-2 mt-3';
+    group.className = `calendar-action-group grid ${showMakeup && showLeave ? 'grid-cols-2' : 'grid-cols-1'} gap-2 mt-3`;
 
     const mkBtn = (cls, color, i18nKey, fallback) => {
         const b = document.createElement('button');
@@ -915,18 +1008,18 @@ function _appendMakeupButtonToDailyCard(container, dateKey) {
         return b;
     };
 
-    group.appendChild(mkBtn(
-        'makeup-from-calendar-btn adjust-btn',
-        'text-indigo-700 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 border-indigo-300 dark:border-indigo-700',
-        'BTN_MAKEUP_FROM_CALENDAR', '+ 補打卡'));
-    group.appendChild(mkBtn(
-        'leave-btn',
-        'text-orange-700 dark:text-orange-200 bg-orange-50 dark:bg-orange-900/30 hover:bg-orange-100 dark:hover:bg-orange-900/50 border-orange-300 dark:border-orange-700',
-        'BTN_LEAVE', '請假'));
-    group.appendChild(mkBtn(
-        'vacation-btn',
-        'text-green-700 dark:text-green-200 bg-green-50 dark:bg-green-900/30 hover:bg-green-100 dark:hover:bg-green-900/50 border-green-300 dark:border-green-700',
-        'BTN_VACATION', '休假'));
+    if (showMakeup) {
+        group.appendChild(mkBtn(
+            'makeup-from-calendar-btn adjust-btn',
+            'text-indigo-700 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 border-indigo-300 dark:border-indigo-700',
+            'BTN_MAKEUP_FROM_CALENDAR', '+ 補打卡'));
+    }
+    if (showLeave) {
+        group.appendChild(mkBtn(
+            'leave-btn',
+            'text-orange-700 dark:text-orange-200 bg-orange-50 dark:bg-orange-900/30 hover:bg-orange-100 dark:hover:bg-orange-900/50 border-orange-300 dark:border-orange-700',
+            'BTN_LEAVE', '請假'));
+    }
 
     container.appendChild(group);
     if (typeof renderTranslations === 'function') renderTranslations(group);
@@ -935,6 +1028,7 @@ function _appendMakeupButtonToDailyCard(container, dateKey) {
 // 暴露給 admin.js 共用
 if (typeof window !== 'undefined') {
     window._appendMakeupButtonToDailyCard = _appendMakeupButtonToDailyCard;
+    window.renderCalendarLegend = renderCalendarLegend;
 }
 
 // #endregion
@@ -1140,6 +1234,9 @@ function _recordTabInHistory(tabId, opts = {}) {
 
 // 返回/前進鍵：切回對應分頁。沒有 state 就看 hash，都沒有就回儀表板。
 window.addEventListener('popstate', (e) => {
+    // A29：還在登入頁（沒有 session）時不切分頁，否則會對後端發
+    // getLocations／getCalendarSummary 而在 console 報錯
+    try { if (!localStorage.getItem('sessionToken')) return; } catch (_) { return; }
     const fromState = e.state && e.state.tab;
     const fromHash = (location.hash || '').replace('#', '');
     const target = TAB_IDS.includes(fromState) ? fromState

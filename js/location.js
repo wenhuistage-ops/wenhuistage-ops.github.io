@@ -47,12 +47,12 @@ function ensureMapInitialized() {
 /**
  * 從後端取得所有打卡地點，並將它們顯示在地圖上。
  */
-async function fetchAndRenderLocationsOnMap() {
+async function fetchAndRenderLocationsOnMap(preloaded) {
     try {
-        //const res = await callApifetch("getLocations");
-        const res = await callApifetch({
-            action: 'getLocations' // 使用 endpoint 變數的值作為 action
-        });
+        // preloaded：呼叫端已經拿到 getLocations 的回應就直接用，不重打一次 API
+        const res = (preloaded && preloaded.ok && Array.isArray(preloaded.locations))
+            ? preloaded
+            : await callApifetch({ action: 'getLocations' });
         // 清除舊的地點標記和圓形
         locationMarkers.clearLayers();
         locationCircles.clearLayers();
@@ -312,6 +312,7 @@ function initAdminAddLocationMapIfNeeded() {
     }
 
     function enableAddIfReady() {
+        // 編輯模式（admin.js 填了 #editing-location-id）同樣要名稱與座標都有才可儲存
         if (nameInput && nameInput.value.trim() !== '' && latInput.value && lngInput.value) {
             addBtn.disabled = false;
         } else {
@@ -439,6 +440,14 @@ function initAdminAddLocationMapIfNeeded() {
         placeMarker({ lat: Number(lat), lng: Number(lng) });
     };
 
+    // 給 admin.js「表單重設」用：拿掉標記與範圍圓，回到還沒選點的狀態
+    window.adminMapClearPoint = () => {
+        if (adminMarker) { adminMap.removeLayer(adminMarker); adminMarker = null; }
+        if (adminCircle) { adminMap.removeLayer(adminCircle); adminCircle = null; }
+        ensurePreviewCircle();
+        enableAddIfReady();
+    };
+
     // If lat/lng already present (e.g., restored), place marker
     if (latInput && lngInput && latInput.value && lngInput.value) {
         const lat = parseFloat(latInput.value);
@@ -492,7 +501,8 @@ function initAdminAddLocationMapIfNeeded() {
             li.dataset.lon = it.lon;
             li.dataset.display = it.display_name || '';
             // ✅ XSS防護：使用 DOMPurify 淨化 HTML
-            li.innerHTML = DOMPurify.sanitize(`<div>${escapeHtml(it.display_name)}</div><small>${escapeHtml(it.type || '')} ${escapeHtml(it.class || '')}</small>`);
+            // 只顯示名稱：Nominatim 的 type / class 是英文代碼（"yes building"），對管理員沒有意義
+            li.innerHTML = DOMPurify.sanitize(`<div>${escapeHtml(it.display_name)}</div>`);
             li.addEventListener('click', () => {
                 const lat = parseFloat(li.dataset.lat);
                 const lon = parseFloat(li.dataset.lon);
@@ -502,8 +512,10 @@ function initAdminAddLocationMapIfNeeded() {
                 if (lngInput) lngInput.value = lon.toFixed(6);
                 // optionally fill name field if empty
                 if (nameInput && (!nameInput.value || nameInput.value.trim() === '')) {
-                    nameInput.value = it.display_name.split(',')[0] || it.display_name;
+                    nameInput.value = String(it.display_name || '').split(',')[0] || it.display_name || '';
                 }
+                // 名稱是在 placeMarker 之後才填的，要再檢查一次，否則「新增地點」一直是停用的
+                enableAddIfReady();
                 clearSearchResults();
             });
             li.addEventListener('keydown', (ev) => {

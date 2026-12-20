@@ -39,8 +39,18 @@ function isPendingAbnormalRecord(record) {
  *   - 該日無記錄 → STATUS_BOTH_MISSING
  *   - 有記錄但 reason 非「正常／請假已批／休假已批／補打卡已批」→ 列為異常
  * 不掃未來日期。
+ *
+ * A18：
+ *   - 整天沒紀錄的週末／國定假日不算異常（本來就不用上班）。
+ *     ⚠️ 補班日：holidays-client 的 getDayKind 目前不分辨補班的週六（2026 全年沒有補班日），
+ *     將來若恢復補班，要在 getDayKind 加判斷，這裡才會把補班日算回來。
+ *   - 今天只有上班卡不算異常（人還在上班，下班卡本來就還沒打）。
+ *
+ * @param {Array} dailyStatus 後端的每日狀態
+ * @param {string} monthKey 'YYYY-MM'
+ * @param {Date} [now] 測試用；預設為現在
  */
-function detectAbnormalLocal(dailyStatus, monthKey) {
+function detectAbnormalLocal(dailyStatus, monthKey, now = new Date()) {
     const m = String(monthKey).match(/^(\d{4})-(\d{1,2})$/);
     if (!m) return [];
     const year = Number(m[1]);
@@ -49,8 +59,13 @@ function detectAbnormalLocal(dailyStatus, monthKey) {
     const byDate = new Map((dailyStatus || []).map(d => [d.date, d]));
     const pad = n => String(n).padStart(2, '0');
 
-    const today = new Date();
+    const today = now;
     const todayKey = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+    // 是不是本來就不用上班的日子（週末、國定假日）；假日表沒載到時至少用星期幾判斷
+    const isDayOff = (key, d) => {
+        if (typeof getDayKind === 'function') return getDayKind(key).kind !== 'workday';
+        return d.getDay() === 0 || d.getDay() === 6;
+    };
 
     const start = new Date(year, monthIdx, 1);
     const end = new Date(year, monthIdx + 1, 1);
@@ -64,7 +79,10 @@ function detectAbnormalLocal(dailyStatus, monthKey) {
         counter++;
         const day = byDate.get(key);
         if (!day) {
+            if (isDayOff(key, d)) continue;
             result.push({ date: key, reason: 'STATUS_BOTH_MISSING', id: `abnormal-${counter}` });
+        } else if (key === todayKey && day.reason === 'STATUS_PUNCH_OUT_MISSING') {
+            continue; // 今天已打上班卡、還沒下班：不是異常
         } else if (
             day.reason !== 'STATUS_PUNCH_NORMAL' &&
             day.reason !== 'STATUS_LEAVE_APPROVED' &&
@@ -91,6 +109,11 @@ async function checkAbnormal(monthsToCheck = 1, forceRefresh = false) {
     const currentDate = new Date();
     const currentMonth = currentDate.getFullYear() + "-" + String(currentDate.getMonth() + 1).padStart(2, "0");
     const sessionUserId = localStorage.getItem("sessionUserId");
+
+    // A18：判斷「這天本來就放假」要用假日表，先確定載好了（有 localStorage 快取，通常不用等）
+    if (typeof ensureHolidaysLoaded === 'function') {
+        try { await ensureHolidaysLoaded(currentDate.getFullYear()); } catch (_) { /* 載不到就只用週末判斷 */ }
+    }
 
     debugLog("檢查異常記錄 - 當前月份:", currentMonth, "檢查月份數:", monthsToCheck, "用戶ID:", sessionUserId);
 
@@ -215,7 +238,7 @@ function renderAbnormalRecords(records) {
             // 判斷異常類型
             const displayReason = record.reason; // 直接使用 reason 作為顯示鍵
 
-            // 只有當上班和下班都沒有打卡時，才顯示請假和休假按鈕
+            // 只有當上班和下班都沒有打卡時，才顯示請假按鈕（A16：請假與休假合成一顆）
             const showLeaveButtons = record.reason === "STATUS_BOTH_MISSING";
 
             // 檢查是否有待審核申請（status: 'pending' 或 'reviewing'）
@@ -242,16 +265,17 @@ function renderAbnormalRecords(records) {
                 ].includes(record.reason);
 
             const li = document.createElement('li');
-            li.className = 'p-3 bg-gray-50 rounded-lg flex justify-between items-center dark:bg-gray-700';
+            li.className = 'p-3 bg-gray-50 rounded-lg flex justify-between items-center gap-2 dark:bg-gray-700';
 
-            // 動態生成按鈕HTML
+            // 動態生成按鈕HTML（A15：按鈕高度至少 44px、之間留間距，見 style.css #abnormal-list button）
             let buttonsHtml = '';
             if (canShowAdjustBtn) {
                 buttonsHtml = `
                     <button data-i18n="ADJUST_BUTTON_TEXT" data-date="${record.displayDate}" data-reason="${record.reason}"
-                            class="adjust-btn text-sm font-semibold
-                                   text-indigo-600 dark:text-indigo-400
-                                   hover:text-indigo-800 dark:hover:text-indigo-300 mr-2">
+                            class="adjust-btn px-3 rounded-lg text-sm font-semibold
+                                   text-indigo-600 dark:text-indigo-300
+                                   bg-indigo-50 dark:bg-indigo-900/30
+                                   hover:bg-indigo-100 dark:hover:bg-indigo-900/50">
                         補打卡
                     </button>`;
             }
@@ -259,16 +283,11 @@ function renderAbnormalRecords(records) {
             if (showLeaveButtons && !hasPendingApplication && !hasLeaveOrVacationRequest) {
                 buttonsHtml += `
                     <button data-i18n="BTN_LEAVE" data-date="${record.displayDate}" data-reason="${record.reason}"
-                            class="leave-btn text-sm font-semibold
-                                   text-orange-600 dark:text-orange-400
-                                   hover:text-orange-800 dark:hover:text-orange-300 mr-2">
+                            class="leave-btn px-3 rounded-lg text-sm font-semibold
+                                   text-orange-700 dark:text-orange-200
+                                   bg-orange-50 dark:bg-orange-900/30
+                                   hover:bg-orange-100 dark:hover:bg-orange-900/50">
                         請假
-                    </button>
-                    <button data-i18n="BTN_VACATION" data-date="${record.displayDate}" data-reason="${record.reason}"
-                            class="vacation-btn text-sm font-semibold
-                                   text-green-600 dark:text-green-400
-                                   hover:text-green-800 dark:hover:text-green-300">
-                        休假
                     </button>`;
             }
 
@@ -297,7 +316,7 @@ function renderAbnormalRecords(records) {
                        data-i18n-key="${displayReason}">
                    </p>
                 </div>
-                <div class="flex flex-wrap gap-1 items-center">
+                <div class="flex flex-wrap gap-2 items-center justify-end">
                     ${statusBadge}
                     ${buttonsHtml}
                 </div>
@@ -326,6 +345,7 @@ if (typeof module !== 'undefined' && module.exports) {
         checkAbnormal,
         enrichAbnormalRecordsWithApplicationStatus,
         renderAbnormalRecords,
+        detectAbnormalLocal,
         isPendingAbnormalRecord,
         PENDING_REASON_CODES,
     };

@@ -71,12 +71,17 @@ async function callApifetch(params, loadingId = "loading") {
  * 這是修復問題 1.1 & 1.2 的關鍵函數
  * @returns {Promise<boolean>} 是否為管理員
  */
+// 最近一次 verifyAdminPermission 拿到的後端回應（給 notifyAdminDenied 判斷「為什麼不是管理員」）
+let _lastAdminCheckRes = null;
+
 async function verifyAdminPermission() {
+    _lastAdminCheckRes = null;
     try {
         // ⚠️ 一律向伺服器驗證，不信任 localStorage 快取：
         // 否則降權（管理員→一般員工）後，舊的 userDept 快取會讓對方繼續看到 admin UI；
         // 且該快取可被使用者於 devtools 自行竄改。安全邊界必須在伺服器。
         const res = await callApifetch({ action: 'checkSession', language: currentLang });
+        _lastAdminCheckRes = res || null;
         if (res && res.ok && res.user) {
             const isAdmin = res.user.dept === "管理員";
             // 順手同步員工端「LINE 漏打卡提醒」開關（重新整理時走這條路徑，不經 ensureLogin）
@@ -92,8 +97,31 @@ async function verifyAdminPermission() {
         return false;
     } catch (error) {
         console.error("驗證管理員權限失敗:", error);
+        _lastAdminCheckRes = { ok: false, code: 'ERR_FIRESTORE_CALL_FAILED' };
         return false;
     }
+}
+
+/**
+ * verifyAdminPermission() 回 false 之後呼叫：依「真正的原因」提示使用者（B14）。
+ *
+ * 以前一律顯示「您沒有管理員權限」，但登入過期、網路斷線也會走到這裡，管理員看了一頭霧水。
+ *   - 登入過期／帳號停用 → 走 handleSessionExpired（提示＋導回登入頁，重複呼叫無妨）
+ *   - 連線失敗等其他錯誤 → 顯示該錯誤的文字
+ *   - 真的不是管理員 → 顯示 noPermissionKey（預設 ERR_NO_PERMISSION）
+ * @param {string} [noPermissionKey] 確定不是管理員時要顯示的 i18n key
+ */
+function notifyAdminDenied(noPermissionKey = 'ERR_NO_PERMISSION') {
+    const res = _lastAdminCheckRes;
+    if (res && res.ok === false) {
+        if (typeof isSessionInvalidResponse === 'function' && isSessionInvalidResponse(res)) {
+            if (typeof handleSessionExpired === 'function') handleSessionExpired(res.code);
+            return;
+        }
+        showNotification(apiErrorText(res), 'error');
+        return;
+    }
+    showNotification(t(noPermissionKey), 'error');
 }
 
 /**
@@ -105,7 +133,7 @@ async function verifyAdminPermission() {
 async function executeAdminOperation(adminOperation) {
     const isAdmin = await verifyAdminPermission();
     if (!isAdmin) {
-        showNotification(t("ERR_NO_PERMISSION") || "您沒有管理員權限", "error");
+        notifyAdminDenied();
         return false;
     }
 

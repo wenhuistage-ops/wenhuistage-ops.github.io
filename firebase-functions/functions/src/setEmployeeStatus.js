@@ -119,8 +119,9 @@ module.exports = onCall(
     // punchReminder 也清，讓 checkSession 立刻回傳新開關值。
     invalidateSessionCacheByUserId(userId);
 
-    // 改 dept 會影響 getAdminList 結果，清同容器 cache（其他容器待 5 分鐘 TTL）
-    if (field === "isAdmin") {
+    // 改 dept / 狀態都會影響 getAdminList 結果（C7：停用、離職的管理員不收通知），
+    // 清同容器 cache（其他容器待 5 分鐘 TTL）
+    if (field === "isAdmin" || field === "active" || field === "resign") {
       invalidateAdminListCache();
     }
 

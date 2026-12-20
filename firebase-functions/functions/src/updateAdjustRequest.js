@@ -12,6 +12,7 @@
  *   1. verifySession
  *   2. 讀目標 doc，驗 ownership + audit='?' + adjustmentType='補打卡'
  *   3. update timestamp 與 note（保留 [員工補卡] prefix）
+ *      （2、3 在同一個 transaction：避免管理員剛核准、員工這邊又把時間改掉）
  *   4. 呼叫 applyEventToMonthly 同步聚合
  *
  * 前端呼叫：
@@ -20,7 +21,8 @@
  * 回傳：
  *   成功：{ ok: true, code: 'UPDATE_ADJUST_REQUEST_SUCCESS' }
  *   失敗：{ ok: false, code: 'ERR_NOT_FOUND' | 'ERR_NO_PERMISSION' |
- *           'ERR_ALREADY_REVIEWED' | 'ERR_NOT_ADJUSTMENT' | 'ERR_INVALID_DATETIME' }
+ *           'ERR_ALREADY_REVIEWED' | 'ERR_NOT_ADJUSTMENT' | 'ERR_INVALID_DATETIME' |
+ *           'ERR_PUNCH_TIME_FUTURE' | 'ERR_MAKEUP_OUT_OF_WINDOW' }
  */
 
 "use strict";
@@ -36,6 +38,8 @@ const {
   makeupReasonLabel,
   formatMakeupNote,
   isReasonableAttendanceDate,
+  checkMakeupTime,
+  ownPendingRequestError,
   isValidDocId,
   notifyAdmins,
   LINE_CHANNEL_ACCESS_TOKEN,
@@ -72,48 +76,41 @@ module.exports = onCall(
     if (!isReasonableAttendanceDate(newDate)) {
       return { ok: false, code: "ERR_INVALID_DATETIME" };
     }
+    // C2：補卡時間不可晚於現在（容許 5 分鐘）、不可早於 45 天前（與 adjustPunch 同規則）
+    const timeErr = checkMakeupTime(newDate);
+    if (timeErr) return { ok: false, ...timeErr };
 
     const ref = db.collection(COLLECTIONS.ATTENDANCE).doc(id);
-    const snap = await ref.get();
-    if (!snap.exists) {
-      return { ok: false, code: "ERR_NOT_FOUND", msg: "申請不存在" };
-    }
-    const data = snap.data();
 
-    // ① 必須是自己的
-    if (data.userId !== session.user.userId) {
-      return { ok: false, code: "ERR_NO_PERMISSION", msg: "只能修改自己的補卡申請" };
-    }
-    // ② 必須仍待審核
-    if (data.audit !== "?") {
-      return {
-        ok: false,
-        code: "ERR_ALREADY_REVIEWED",
-        msg: "此申請已審核（已核准或已退回），不能再修改",
-      };
-    }
-    // ③ 必須是補打卡（不能改請假 / 一般打卡 / 虛擬卡）
-    if (data.adjustmentType !== "補打卡") {
-      return {
-        ok: false,
-        code: "ERR_NOT_ADJUSTMENT",
-        msg: "僅能修改 adjustmentType='補打卡' 的紀錄",
-      };
+    // C9：檢查與寫入包在同一個 transaction（與 _review.js reviewRequest 同一做法）。
+    // 舊版先 get 再 update，管理員若剛好在中間核准，員工這邊的 update 會把
+    // 「已核准」的補卡時間改掉（核准的是 A 時間，實際存的是 B 時間）。
+    // 條件：① 自己的 ② 仍待審 ③ 是補打卡（不能改請假 / 一般打卡 / 虛擬卡）
+    let data;
+    let reasonCode = "";
+    try {
+      data = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const d = snap.exists ? snap.data() : null;
+        const errCode = ownPendingRequestError(d, session.user.userId);
+        if (errCode) throw { _code: errCode };
+        // 保留 [員工補卡] prefix 與原因標籤，使用者送過來的 note 是新內容
+        reasonCode = reasonGiven ? String(reasonInput) : String(d.makeupReason || "");
+        tx.update(ref, {
+          timestamp: admin.firestore.Timestamp.fromDate(newDate),
+          note: formatMakeupNote(reasonCode, rawNote),
+          makeupReason: reasonCode,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        return d;
+      });
+    } catch (e) {
+      if (e && e._code) return { ok: false, code: e._code };
+      throw e;
     }
 
-    // 保留 [員工補卡] prefix 與原因標籤，使用者送過來的 note 是新內容
-    const reasonCode = reasonGiven ? String(reasonInput) : String(data.makeupReason || "");
-    const noteWithTag = formatMakeupNote(reasonCode, rawNote);
-
-    // 同步聚合：先記舊月份 cache invalidate，再 update，再 invalidate 新月份
+    // 同步聚合：舊日期與新日期的 cache 都要失效
     const oldPunchDate = data.timestamp?.toDate?.() || data.timestamp;
-
-    await ref.update({
-      timestamp: admin.firestore.Timestamp.fromDate(newDate),
-      note: noteWithTag,
-      makeupReason: reasonCode,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
 
     // 失效兩個月份的 cache（舊 + 新）並觸發聚合重算
     if (oldPunchDate) invalidateMonthlyCacheForDate(oldPunchDate, session.user.userId);

@@ -132,6 +132,8 @@ async function doPunch(type) {
                 if (typeof cacheManager !== 'undefined' && typeof cacheManager.invalidate === 'function') {
                     cacheManager.invalidate('month');
                 }
+                // A18：打卡成功後重算異常清單（今天的「本日未打卡」要馬上消失）
+                _refreshAbnormalAfterPunch();
 
                 const totalTime = apiEnd - punchStartTime;
                 // 🚀 P5-1 性能統計輸出
@@ -195,22 +197,45 @@ async function doPunch(type) {
 // #region 權限拒絕降級
 // ===================================
 
+/** 打卡成功後重算異常清單（A18）；失敗只記錄，不影響打卡結果 */
+function _refreshAbnormalAfterPunch() {
+    if (typeof checkAbnormal !== 'function') return;
+    try {
+        if (typeof cacheManager !== 'undefined' && cacheManager?.clear) cacheManager.clear('abnormal');
+    } catch (_) { /* ignore */ }
+    checkAbnormal(1, true).catch((err) => console.warn('打卡後刷新異常清單失敗:', err));
+}
+
 // 處理地理位置權限被拒絕的情況
 async function handleLocationPermissionDenied(button, type) {
     generalButtonState(button, 'idle');
 
-    // 友善引導：跳出平台對應的「如何開啟定位」步驟 + 「重新嘗試」，
-    // 並保留管理員手動打卡（無定位）為次要選項。
+    // 友善引導：跳出平台對應的「如何開啟定位」步驟 + 「重新嘗試」。
+    // A8：次要選項依身分不同 —— 管理員才看得到「管理員手動打卡（無定位）」；
+    // 一般員工按那顆只會得到「僅限管理員」，是死路，改給「改用今日補卡」。
+    // （localStorage 的 userDept 只決定顯示哪顆鈕，真正的權限由後端驗證）
     if (typeof showLocationPermissionHelp === 'function') {
+        let isAdminUser = false;
+        try { isAdminUser = localStorage.getItem('userDept') === '管理員'; } catch (_) { /* ignore */ }
+        const todayMakeupBtn = document.getElementById('today-makeup-btn');
+        let secondary = null;
+        if (isAdminUser) {
+            secondary = {
+                label: t('PROCEED_WITHOUT_LOCATION_BTN') || '管理員手動打卡（無定位）',
+                onClick: () => submitPunchWithoutLocation(button)
+            };
+        } else if (todayMakeupBtn) {
+            secondary = {
+                label: tOr('LOC_HELP_USE_TODAY_MAKEUP', '改用今日補卡'),
+                onClick: () => todayMakeupBtn.click()
+            };
+        }
         showLocationPermissionHelp({
             onRetry: () => {
                 geolocationPermissionStatus = null; // 清權限快取再試
                 if (typeof type === 'string') doPunch(type);
             },
-            secondary: {
-                label: t('PROCEED_WITHOUT_LOCATION_BTN') || '管理員手動打卡（無定位）',
-                onClick: () => submitPunchWithoutLocation(button)
-            }
+            secondary: secondary
         });
         return;
     }
@@ -231,7 +256,9 @@ async function submitPunchWithoutLocation(button) {
         // 🌟 修正點 (問題1.1)：使用新的驗證函數
         const isAdmin = await verifyAdminPermission();
         if (!isAdmin) {
-            showNotification(t('ADMIN_ONLY_FEATURE') || '此功能僅限管理員使用', "error");
+            // B14：登入過期時不要說「僅限管理員」，由 notifyAdminDenied 區分原因
+            if (typeof notifyAdminDenied === 'function') notifyAdminDenied('ADMIN_ONLY_FEATURE');
+            else showNotification(t('ADMIN_ONLY_FEATURE') || '此功能僅限管理員使用', "error");
             generalButtonState(button, 'idle');
             return;
         }
@@ -252,7 +279,13 @@ async function submitPunchWithoutLocation(button) {
         generalButtonState(button, 'idle');
 
         if (res.ok) {
-            // 🚀 P5-3 優化：移除無定位打卡後的異常記錄檢查，減少 API 調用
+            // B20：成功後今日紀錄要多一筆（與一般打卡相同的樂觀更新），並啟動 60 秒冷卻
+            _lastPunchTimes[punchType] = Date.now();
+            if (typeof appendTodayPunch === 'function') appendTodayPunch(punchType, new Date());
+            if (typeof cacheManager !== 'undefined' && typeof cacheManager.invalidate === 'function') {
+                cacheManager.invalidate('month');
+            }
+            _refreshAbnormalAfterPunch();
         }
     } catch (err) {
         console.error('無定位打卡失敗:', err);

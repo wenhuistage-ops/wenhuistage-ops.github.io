@@ -50,6 +50,12 @@ const _tt = (key, fallback) => {
  * @returns {string}
  */
 function _errText(err, fallbackKey) {
+    // 錯誤碼帶參數（例：ERR_BREAK_OVERLAP 的 {a}、{b}）→ 代入後再顯示
+    if (err && typeof err === 'object' && err.params && typeof err.code === 'string'
+        && /^[A-Z][A-Z0-9_]{2,}$/.test(err.code) && typeof t === 'function') {
+        const text = t(err.code, err.params);
+        if (text && text !== err.code) return text;
+    }
     if (typeof apiErrorText === 'function') return apiErrorText(err, fallbackKey);
     return _tt(fallbackKey || 'UNKNOWN_ERROR', '發生未知錯誤，請稍後重試');
 }
@@ -200,12 +206,12 @@ function showReasonDialog(opts = {}) {
         modal.id = modalId;
         modal.className = 'fixed inset-0 z-[1300] flex items-center justify-center bg-black/50 p-4';
         modal.innerHTML = DOMPurify.sanitize(`
-            <div class="bg-white dark:bg-gray-800 rounded-xl p-5 w-full max-w-md shadow-2xl">
+            <div class="bg-white dark:bg-gray-800 rounded-xl p-5 w-full max-w-md shadow-2xl max-h-[calc(100dvh-2rem)] overflow-y-auto">
                 <h3 id="admin-reason-title" class="text-lg font-bold text-gray-900 dark:text-white mb-2">
                     ${escapeHtml(_tt(opts.titleKey || 'ENTER_REJECTION_REASON', opts.titleFallback || '請輸入退回原因'))}
                 </h3>
                 ${opts.detail ? `<p class="text-sm text-gray-600 dark:text-gray-300 mb-3 whitespace-pre-line">${escapeHtml(opts.detail)}</p>` : ''}
-                <textarea id="admin-reason-input" rows="3"
+                <textarea id="admin-reason-input" rows="3" aria-labelledby="admin-reason-title"
                     placeholder="${escapeHtml(_tt(opts.placeholderKey || 'REJECTION_REASON_PLACEHOLDER', '員工會看到這段文字，可留空'))}"
                     class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white"></textarea>
                 <div class="mt-4 flex gap-2">
@@ -320,6 +326,12 @@ async function renderAdminCalendar(userId, date) {
         console.time('  ├─ addWeekdayLabels');
         _addWeekdayLabelsToAdminCalendar(year, month);
         console.timeEnd('  ├─ addWeekdayLabels');
+
+        // 月曆顏色圖例（共用 ui.js 的 renderCalendarLegend；該函式不存在就略過）
+        if (typeof renderCalendarLegend === 'function') {
+            const legendEl = document.getElementById('admin-calendar-legend');
+            if (legendEl) renderCalendarLegend(legendEl);
+        }
       } catch (err) {
         console.error('渲染員工月曆失敗：', err);
         // 這份快取渲染會炸，留著只會讓「重試」永遠踩同一顆地雷 → 丟掉，重試才會重抓
@@ -539,13 +551,19 @@ async function preloadAdjacentAdminMonths(currentDate, userId) {
  * @param {string} userId - 管理員選定的員工 ID
  */
 async function renderAdminDailyRecords(dateKey, userId) {
-    // 確保使用全域變數，而非 document.getElementById
-    adminDailyRecordsTitle.textContent = t("DAILY_RECORDS_TITLE", { dateKey: dateKey });
+    // B4：記住這張卡現在是「誰的哪一天」。換員工 / 換月份會清掉；異動後依此重畫。
+    const shown = { dateKey, userId };
+    _adminDailyShown = shown;
+    // B4：標題寫出員工姓名，避免看著上一位員工的卡片去改資料
+    adminDailyRecordsTitle.textContent = t('ADMIN_DAILY_RECORDS_TITLE', { name: _adminEmployeeName(userId), dateKey });
     if (typeof renderDayKindBadge === 'function') {
         renderDayKindBadge(adminDailyRecordsTitle, dateKey);
     }
 
     adminDailyRecordsList.replaceChildren();
+    // 上一天的摘要與「代補卡」按鈕先拿掉，載入期間不留舊內容
+    adminDailyRecordsList.parentNode
+        .querySelectorAll('.daily-summary, .makeup-as-admin-btn').forEach((el) => el.remove());
     adminDailyRecordsEmpty.style.display = 'none';
     adminDailyRecordsCard.style.display = 'block';
     adminRecordsLoading.style.display = 'block';
@@ -564,6 +582,7 @@ async function renderAdminDailyRecords(dateKey, userId) {
             loadMonthDetailData(monthKey, userId),
             (typeof loadBreakTimes === 'function') ? loadBreakTimes() : Promise.resolve([]),
         ]);
+        if (_adminDailyShown !== shown) return;   // 等待期間已換日期 / 員工：丟掉這次結果
         adminRecordsLoading.style.display = 'none';
         renderRecords(details || [], breakTimes || []);
     } catch (err) {
@@ -607,13 +626,14 @@ async function renderAdminDailyRecords(dateKey, userId) {
                         li.classList.add('bg-gray-50', 'dark:bg-gray-700'); // 其他類型（灰色系）
                     }
 
-                    // 根據 r.type 的值來選擇正確的翻譯鍵值
-                    const typeKey = r.type === '上班' ? 'PUNCH_IN' : 'PUNCH_OUT';
+                    // 類型走翻譯（請假 / 休假紀錄原本一律被顯示成「下班」）
+                    const typeLabel = _adminRecordTypeLabel(r.type);
 
-                    // 系統虛擬卡（dailyVirtualPunch 寫入）對使用者顯示時翻譯
+                    // 系統虛擬卡（dailyVirtualPunch 寫入）對使用者顯示時翻譯；
+                    // 請假紀錄的 location 欄存的是假別 → 翻成目前語言
                     const locationDisplay = r.location === '系統虛擬卡'
-                        ? (typeof t === 'function' ? t('LOCATION_VIRTUAL_PUNCH') : r.location)
-                        : r.location;
+                        ? _tt('LOCATION_VIRTUAL_PUNCH', r.location)
+                        : (r.adjustmentType === '系統請假記錄' ? leaveKindLabel(r.location) : r.location);
 
                     // 2026-05-15：admin CRUD — 編輯按鈕對所有 record 顯示，
                     //   「刪除」按鈕除請假記錄外都顯示（與後端 deleteAttendance 白名單一致）
@@ -637,10 +657,11 @@ async function renderAdminDailyRecords(dateKey, userId) {
                                                border border-rose-300 dark:border-rose-700 rounded transition"
                                         data-doc-id="${safeId}"
                                         data-adjustment-type="${escapeHtml(adjType)}"
-                                        data-record-time="${r.time || ''}"
+                                        data-record-time="${escapeHtml(r.time || '')}"
                                         data-record-type="${safeType}"
-                                        data-i18n="BTN_DELETE">
-                                    <i class="fas fa-trash-alt mr-1"></i>刪除
+                                        data-record-date="${escapeHtml(dateKey)}"
+                                        data-user-id="${escapeHtml(userId)}">
+                                    <i class="fas fa-trash-alt mr-1"></i><span data-i18n="BTN_DELETE">${escapeHtml(_tt('BTN_DELETE', '刪除'))}</span>
                                 </button>` : '';
 
                         actionBtnsHtml = `
@@ -652,22 +673,22 @@ async function renderAdminDailyRecords(dateKey, userId) {
                                                border border-indigo-300 dark:border-indigo-700 rounded transition"
                                         data-doc-id="${safeId}"
                                         data-record-type="${safeType}"
-                                        data-record-time="${r.time || ''}"
-                                        data-record-date="${dateKey}"
+                                        data-record-time="${escapeHtml(r.time || '')}"
+                                        data-record-date="${escapeHtml(dateKey)}"
                                         data-record-note="${safeNote}"
                                         data-record-audit="${safeAudit}"
                                         data-record-location="${safeLocation}"
                                         data-record-adjtype="${escapeHtml(adjType)}"
-                                        data-i18n="BTN_EDIT">
-                                    <i class="fas fa-pen mr-1"></i>編輯
+                                        data-user-id="${escapeHtml(userId)}">
+                                    <i class="fas fa-pen mr-1"></i><span data-i18n="BTN_EDIT">${escapeHtml(_tt('BTN_EDIT', '編輯'))}</span>
                                 </button>
                                 ${deleteBtnHtml}
                             </div>`;
                     } else {
                         actionBtnsHtml = `
-                            <p class="mt-2 text-xs text-amber-600 dark:text-amber-400" data-i18n="ADMIN_LEGACY_NO_DOC_ID">
+                            <p class="mt-2 text-xs text-amber-600 dark:text-amber-400">
                                 <i class="fas fa-exclamation-triangle mr-1"></i>
-                                ${escapeHtml(_tt('ADMIN_LEGACY_NO_DOC_ID', '舊版聚合資料無 doc id，請刷新本月後再操作'))}
+                                <span data-i18n="ADMIN_LEGACY_NO_DOC_ID">${escapeHtml(_tt('ADMIN_LEGACY_NO_DOC_ID', '舊版聚合資料無 doc id，請刷新本月後再操作'))}</span>
                             </p>`;
                     }
 
@@ -678,7 +699,7 @@ async function renderAdminDailyRecords(dateKey, userId) {
                     // 產生單一打卡記錄的 HTML
                     // ✅ XSS防護：使用 DOMPurify 淨化 HTML
                     const recordHtml = `
-                        <p class="font-medium text-gray-800 dark:text-white">${r.time} - ${t(typeKey)}${sourceBadge}</p>
+                        <p class="font-medium text-gray-800 dark:text-white">${escapeHtml(r.time || '')} - ${escapeHtml(typeLabel)}${sourceBadge}</p>
                         <p class="text-sm text-gray-500 dark:text-gray-400"><span data-i18n="LABEL_LOCATION">${escapeHtml(_tt('LABEL_LOCATION', '地點'))}</span>：${escapeHtml(locationDisplay)}</p>
                         <p class="text-sm text-gray-500 dark:text-gray-400"><span data-i18n="RECORD_NOTE_PREFIX">備註：</span>${escapeHtml(r.note)}</p>
                         ${actionBtnsHtml}
@@ -787,9 +808,34 @@ function _appendAdminMakeupButton(container, dateKey, targetUserId) {
     btn.dataset.targetUserId = targetUserId;
     btn.dataset.reason = 'STATUS_BOTH_MISSING';
     btn.setAttribute('data-i18n', 'BTN_MAKEUP_AS_ADMIN');
-    btn.textContent = '+ 代員工補卡';
+    btn.textContent = _tt('BTN_MAKEUP_AS_ADMIN', '+ 代員工補卡');
     container.appendChild(btn);
-    if (typeof renderTranslations === 'function') renderTranslations(btn);
+}
+
+/** 目前「當日打卡紀錄」卡片顯示的是誰的哪一天：{ dateKey, userId }；沒顯示時為 null */
+let _adminDailyShown = null;
+
+/** 員工姓名（找不到時退回 userId 前 8 碼），給標題 / 確認框 / 彈窗用 */
+function _adminEmployeeName(userId) {
+    const emp = (allEmployeeList || []).find((e) => e && e.userId === userId);
+    return (emp && emp.name) || String(userId || '').slice(0, 8);
+}
+
+/**
+ * B4：換員工 / 換月份時把「當日打卡紀錄」卡片清空並藏起來，
+ * 否則卡片還是上一位員工的，按「編輯 / 刪除」會改到別人的紀錄。
+ */
+function _resetAdminDailyRecords() {
+    _adminDailyShown = null;
+    if (typeof adminDailyRecordsCard === 'undefined' || !adminDailyRecordsCard) return;
+    adminDailyRecordsCard.style.display = 'none';
+    adminDailyRecordsList.replaceChildren();
+    adminDailyRecordsList.parentNode
+        .querySelectorAll('.daily-summary, .makeup-as-admin-btn').forEach((el) => el.remove());
+    ['admin-edit-record-modal', 'admin-makeup-modal'].forEach((id) => {
+        const m = document.getElementById(id);
+        if (m) m.remove();
+    });
 }
 
 /**
@@ -808,11 +854,15 @@ function _initAdminAttendanceActions() {
             const adjType = btn.dataset.adjustmentType || '';
             if (!docId) return;
             const tt = (k, fb) => _tt(k, fb);   // 見上方 _tt 說明（t 找不到會回 key 本身）
-            // 同一天可能有多筆同時間紀錄（如誤按下班後又按上班），確認訊息必須標明是哪一筆
+            // 同一天可能有多筆同時間紀錄（如誤按下班後又按上班），確認訊息必須標明是哪一筆；
+            // B4 / B24：也要寫出是哪位員工、哪一天
+            const delUserId = btn.dataset.userId || adminSelectedUserId;
             const recLabel = [
+                _adminEmployeeName(delUserId),
+                btn.dataset.recordDate || '',
                 btn.dataset.recordTime || '',
-                btn.dataset.recordType || '',
-                adjType || tt('BADGE_SOURCE_NORMAL', '正常打卡'),
+                _adminRecordTypeLabel(btn.dataset.recordType || ''),
+                _adminAdjTypeLabel(adjType),
             ].filter(Boolean).join(' ');
             const confirmMsg = tt('MSG_ADMIN_DELETE_CONFIRM', '確定要刪除這筆紀錄？此操作無法復原。') +
                 (recLabel ? `\n\n${recLabel}` : '');
@@ -825,7 +875,7 @@ function _initAdminAttendanceActions() {
                 const res = await callApifetch({ action: 'deleteAttendance', id: docId });
                 if (res && res.ok) {
                     showNotification(tt('MSG_ADMIN_DELETE_SUCCESS', '紀錄已刪除'), 'success');
-                    _refreshAdminAfterMutation();
+                    _refreshAdminAfterMutation(delUserId);
                 } else {
                     showNotification(_errText(res, 'MSG_ADMIN_DELETE_FAILED'), 'error');
                     btn.disabled = false;
@@ -850,6 +900,7 @@ function _initAdminAttendanceActions() {
                 audit: btn.dataset.recordAudit || '',
                 locationName: btn.dataset.recordLocation || '',
                 adjustmentType: btn.dataset.recordAdjtype || '',
+                userId: btn.dataset.userId || adminSelectedUserId,
             });
             return;
         }
@@ -865,14 +916,46 @@ function _initAdminAttendanceActions() {
     });
 }
 
+/** 後端存的打卡類型（上班/下班/請假/休假）→ 目前語言 */
+function _adminRecordTypeLabel(type) {
+    const KEY = { '上班': 'PUNCH_IN', '下班': 'PUNCH_OUT', '請假': 'LEAVE_GROUP_LEAVE', '休假': 'LEAVE_GROUP_VACATION' };
+    return KEY[type] ? _tt(KEY[type], type) : String(type || '');
+}
+
+/** 後端存的 adjustmentType（中文）→ 目前語言的來源名稱 */
+function _adminAdjTypeLabel(adjType) {
+    const KEY = {
+        '': 'BADGE_SOURCE_NORMAL', '補打卡': 'BADGE_REPAIR',
+        '系統虛擬卡': 'BADGE_SOURCE_VIRTUAL', '系統請假記錄': 'BADGE_SOURCE_LEAVE',
+    };
+    const k = KEY[adjType || ''];
+    return k ? _tt(k, adjType || '正常打卡') : String(adjType);
+}
+
 /**
- * mutation 後重 render：清快取 + renderAdminCalendar
+ * mutation 後重 render：清快取 → 月曆 → 當日卡片（B6）→ KPI / 統計 / 表格
+ * @param {string} [userId] 被異動的員工；省略 = 目前選的員工
  */
-function _refreshAdminAfterMutation() {
-    if (adminSelectedUserId && adminCurrentDate) {
-        _invalidateAdminCaches(adminSelectedUserId);
-        renderAdminCalendar(adminSelectedUserId, adminCurrentDate).catch(console.error);
-    }
+function _refreshAdminAfterMutation(userId) {
+    const uid = userId || adminSelectedUserId;
+    if (!uid || !adminCurrentDate) return;
+    _invalidateAdminCaches(uid);
+    if (uid !== adminSelectedUserId) return;   // 已換到別的員工：清快取就夠了
+    const shown = _adminDailyShown;
+    // 先畫月曆（它會重抓並寫回月快取），其餘幾張卡再從快取取，不會多打 API
+    renderAdminCalendar(uid, adminCurrentDate).then(() => {
+        if (uid !== adminSelectedUserId) return null;
+        const jobs = [
+            renderEmployeeKpi(uid, adminCurrentDate),
+            renderEmployeeStreakAndLeaveStats(uid, adminCurrentDate),
+            renderEmployeePunchTable(uid, adminCurrentDate),
+        ];
+        // B6：當日卡片還開著（且還是同一位員工）就重抓重畫
+        if (shown && shown.userId === uid && _adminDailyShown === shown) {
+            jobs.push(renderAdminDailyRecords(shown.dateKey, uid));
+        }
+        return Promise.all(jobs);
+    }).catch(console.error);
 }
 
 /**
@@ -919,19 +1002,32 @@ function _openAdminEditModal(rec) {
         ? [{ value: curKindRaw, label: curKindRaw }, ...kindOpts]
         : kindOpts;
 
+    // B16：標題依類型（請假紀錄不叫「打卡紀錄」），並寫出是誰、哪一天
+    const empName = _adminEmployeeName(rec.userId || adminSelectedUserId);
+    const titleText = isLeave
+        ? tt('ADMIN_EDIT_LEAVE_TITLE', '編輯請假紀錄')
+        : tt('ADMIN_EDIT_TITLE', '編輯打卡紀錄');
+    const AUDIT_LABEL = {
+        '?': tt('STATUS_PENDING', '待審核'), 'v': tt('STATUS_APPROVED', '已核准'), 'x': tt('STATUS_REJECTED', '已退回'),
+    };
+
     modal.innerHTML = DOMPurify.sanitize(`
-        <div class="bg-white dark:bg-gray-800 rounded-xl p-5 w-full max-w-md shadow-2xl">
-            <div class="flex items-center justify-between mb-3">
+        <div class="bg-white dark:bg-gray-800 rounded-xl p-5 w-full max-w-md shadow-2xl max-h-[calc(100dvh-2rem)] overflow-y-auto">
+            <div class="flex items-center justify-between mb-1">
                 <h3 id="admin-edit-title" class="text-lg font-bold text-gray-900 dark:text-white">
-                    <i class="fas fa-pen mr-2 text-indigo-600"></i>${tt('ADMIN_EDIT_TITLE', '編輯打卡紀錄')}
+                    <i class="fas fa-pen mr-2 text-indigo-600"></i>${escapeHtml(titleText)}
                 </h3>
-                <button id="admin-edit-close" aria-label="${escapeHtml(tt('BTN_CLOSE', '關閉'))}" class="text-gray-500 hover:text-gray-800 dark:text-gray-300 dark:hover:text-white text-2xl leading-none">&times;</button>
+                <button id="admin-edit-close" type="button" aria-label="${escapeHtml(tt('BTN_CLOSE', '關閉'))}" class="text-gray-500 hover:text-gray-800 dark:text-gray-300 dark:hover:text-white text-2xl leading-none">&times;</button>
             </div>
+            <p class="text-sm text-gray-600 dark:text-gray-300 mb-3">
+                <span class="font-semibold break-words">${escapeHtml(empName)}</span>
+                <span class="mx-1">·</span>${escapeHtml(rec.date || '')} ${escapeHtml(rec.time || '')}
+            </p>
 
             <div class="space-y-3">
                 ${isLeave ? `
                 <div>
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label for="admin-edit-leave-group" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                         ${tt('ADMIN_EDIT_LEAVE_GROUP', '假別群組')}
                     </label>
                     <select id="admin-edit-leave-group" class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
@@ -940,7 +1036,7 @@ function _openAdminEditModal(rec) {
                     </select>
                 </div>
                 <div>
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label for="admin-edit-leave-kind" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                         ${tt('ADMIN_EDIT_LEAVE_KIND', '假別')}
                     </label>
                     <select id="admin-edit-leave-kind" class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
@@ -949,7 +1045,7 @@ function _openAdminEditModal(rec) {
                 </div>
                 ` : `
                 <div>
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label for="admin-edit-type" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                         ${tt('LABEL_TYPE', '類型')}
                     </label>
                     <select id="admin-edit-type" class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
@@ -961,7 +1057,7 @@ function _openAdminEditModal(rec) {
                 `}
 
                 <div>
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label for="admin-edit-datetime" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                         ${tt('LABEL_DATETIME', '日期與時間')}
                     </label>
                     <input type="datetime-local" id="admin-edit-datetime"
@@ -971,7 +1067,7 @@ function _openAdminEditModal(rec) {
 
                 ${isLeave ? '' : `
                 <div>
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label for="admin-edit-location" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                         ${tt('LABEL_LOCATION', '地點')}
                     </label>
                     <input type="text" id="admin-edit-location"
@@ -982,7 +1078,7 @@ function _openAdminEditModal(rec) {
                 `}
 
                 <div>
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label for="admin-edit-audit" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                         ${tt('LABEL_AUDIT', '審核狀態')}
                     </label>
                     <select id="admin-edit-audit" class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
@@ -994,7 +1090,7 @@ function _openAdminEditModal(rec) {
                 </div>
 
                 <div>
-                    <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    <label for="admin-edit-note" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                         ${tt('NOTE_LABEL', '備註')}
                     </label>
                     <textarea id="admin-edit-note" rows="2"
@@ -1061,6 +1157,17 @@ function _openAdminEditModal(rec) {
             tsIso = d.toISOString();
         }
 
+        // B16：改審核狀態等於直接核准 / 退回，要先確認一次
+        if (newAudit && newAudit !== (rec.audit || '')) {
+            const okAudit = await showConfirmDialog(t('ADMIN_CONFIRM_CHANGE_AUDIT', {
+                name: empName,
+                date: rec.date || '',
+                from: AUDIT_LABEL[rec.audit] || tt2('ADMIN_AUDIT_NONE', '無'),
+                to: AUDIT_LABEL[newAudit] || newAudit,
+            }), { variant: 'warning' });
+            if (!okAudit) return;
+        }
+
         submitBtn.disabled = true;
         submitBtn.textContent = tt2('LOADING', '處理中...');
         try {
@@ -1104,7 +1211,7 @@ function _openAdminEditModal(rec) {
             }
             showNotification(tt2('UPDATE_ATTENDANCE_SUCCESS', '紀錄已更新'), 'success');
             close();
-            _refreshAdminAfterMutation();
+            _refreshAdminAfterMutation(rec.userId);
         } catch (err) {
             console.error('admin edit 失敗:', err);
             showNotification(tt2('NETWORK_ERROR', '網路錯誤'), 'error');
@@ -1124,16 +1231,40 @@ function _openAdminEditModal(rec) {
  *   - 「送出」按鈕
  */
 async function _openAdminMakeupModal(dateKey, targetUserId) {
-    const empName = (allEmployeeList || []).find((e) => e.userId === targetUserId)?.name || targetUserId.slice(0, 8);
+    const empName = _adminEmployeeName(targetUserId);
     const modalId = 'admin-makeup-modal';
     let modal = document.getElementById(modalId);
     if (modal) modal.remove();
     modal = document.createElement('div');
     modal.id = modalId;
-    modal.className = 'fixed inset-0 z-[1200] flex items-center justify-center bg-black/50';
+    modal.className = 'fixed inset-0 z-[1200] flex items-center justify-center bg-black/50 p-4';
 
     const tt = (k, fb) => _tt(k, fb);   // 見上方 _tt 說明（t 找不到會回 key 本身）
+
+    // B28：預設模式看當天已有的卡 —— 已有上班卡就預設「只補下班」（反之亦然），
+    // 兩邊都沒有才是「補全日」。月資料多半已在快取裡，不會多打 API。
     let currentMode = 'full'; // 'in' | 'out' | 'full'
+    try {
+        const days = await loadMonthDetailData(String(dateKey).slice(0, 7), targetUserId);
+        const day = (days || []).find((x) => x && x.date === dateKey);
+        const recs = (day && Array.isArray(day.record)) ? day.record : [];
+        const hasIn = recs.some((r) => r.type === '上班');
+        const hasOut = recs.some((r) => r.type === '下班');
+        if (hasIn && !hasOut) currentMode = 'out';
+        else if (hasOut && !hasIn) currentMode = 'in';
+    } catch (err) {
+        console.warn('代補卡：讀取當日紀錄失敗，預設補全日', err);
+    }
+
+    // B28：切換模式不清掉已填的內容 —— 值存在這裡，每次重畫前先收回來
+    const vals = { in: '09:00', out: '18:00', note: '' };
+    function capture() {
+        const g = (id) => modal.querySelector(`#${id}`);
+        if (g('admin-makeup-in')) vals.in = g('admin-makeup-in').value;
+        if (g('admin-makeup-out')) vals.out = g('admin-makeup-out').value;
+        if (g('admin-makeup-single')) vals[currentMode === 'in' ? 'in' : 'out'] = g('admin-makeup-single').value;
+        if (g('admin-makeup-note')) vals.note = g('admin-makeup-note').value;
+    }
 
     // 渲染整個 modal 內容（mode 切換時 re-render）
     function renderModal() {
@@ -1141,60 +1272,64 @@ async function _openAdminMakeupModal(dateKey, targetUserId) {
         const isOut = currentMode === 'out';
         const isFull = currentMode === 'full';
 
-        const activeCls = 'bg-amber-600 text-white';
+        const activeCls = 'bg-amber-700 text-white';
         const inactiveCls = 'bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-600';
+        const inputCls = 'w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white';
+        const labelCls = 'block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1';
 
         const inputsHtml = isFull ? `
             <div>
-                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">${tt('LABEL_PUNCH_IN_TIME', '上班時間')} (HH:MM)</label>
-                <input type="time" id="admin-makeup-in" value="09:00"
-                       class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
+                <label for="admin-makeup-in" class="${labelCls}">${escapeHtml(tt('LABEL_PUNCH_IN_TIME', '上班時間'))} (HH:MM)</label>
+                <input type="time" id="admin-makeup-in" value="${escapeHtml(vals.in)}" class="${inputCls}">
             </div>
             <div>
-                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">${tt('LABEL_PUNCH_OUT_TIME', '下班時間')} (HH:MM)</label>
-                <input type="time" id="admin-makeup-out" value="18:00"
-                       class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
+                <label for="admin-makeup-out" class="${labelCls}">${escapeHtml(tt('LABEL_PUNCH_OUT_TIME', '下班時間'))} (HH:MM)</label>
+                <input type="time" id="admin-makeup-out" value="${escapeHtml(vals.out)}" class="${inputCls}">
             </div>` : `
             <div>
-                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">${isIn ? tt('LABEL_PUNCH_IN_TIME', '上班時間') : tt('LABEL_PUNCH_OUT_TIME', '下班時間')} (HH:MM)</label>
-                <input type="time" id="admin-makeup-single" value="${isIn ? '09:00' : '18:00'}"
-                       class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
+                <label for="admin-makeup-single" class="${labelCls}">${escapeHtml(isIn ? tt('LABEL_PUNCH_IN_TIME', '上班時間') : tt('LABEL_PUNCH_OUT_TIME', '下班時間'))} (HH:MM)</label>
+                <input type="time" id="admin-makeup-single" value="${escapeHtml(isIn ? vals.in : vals.out)}" class="${inputCls}">
             </div>`;
 
         const submitText = isFull
             ? tt('BTN_ADMIN_MAKEUP_SUBMIT_FULL', '送出（上下班各一筆）')
             : (isIn ? tt('BTN_ADMIN_MAKEUP_SUBMIT_IN', '送出（補上班一筆）') : tt('BTN_ADMIN_MAKEUP_SUBMIT_OUT', '送出（補下班一筆）'));
+        const modeBtn = (mode, on, key, fb) =>
+            `<button type="button" data-admin-mode="${mode}" aria-pressed="${on ? 'true' : 'false'}" class="admin-makeup-mode-btn px-2 py-1 rounded text-sm font-medium transition ${on ? activeCls : inactiveCls}">${escapeHtml(tt(key, fb))}</button>`;
 
         modal.innerHTML = DOMPurify.sanitize(`
-            <div class="bg-white dark:bg-gray-800 rounded-xl p-5 w-[92%] max-w-md shadow-2xl">
-                <h3 class="text-lg font-bold mb-3 text-gray-900 dark:text-white">
-                    <i class="fas fa-user-edit mr-2 text-amber-600"></i>${tt('BTN_MAKEUP_AS_ADMIN', '代員工補卡')}
-                </h3>
-                <p class="text-sm text-gray-600 dark:text-gray-300 mb-2">${tt('LABEL_EMPLOYEE', '員工')}：<span class="font-semibold">${escapeHtml(empName)}</span></p>
-                <p class="text-sm text-gray-600 dark:text-gray-300 mb-3">${tt('TABLE_HEADER_DATE', '日期')}：<span class="font-semibold">${dateKey}</span></p>
+            <div class="bg-white dark:bg-gray-800 rounded-xl p-5 w-full max-w-md shadow-2xl max-h-[calc(100dvh-2rem)] overflow-y-auto">
+                <div class="flex items-center justify-between mb-3">
+                    <h3 id="admin-makeup-title" class="text-lg font-bold text-gray-900 dark:text-white">
+                        <i class="fas fa-user-edit mr-2 text-amber-600"></i>${escapeHtml(tt('ADMIN_MAKEUP_TITLE', '代員工補卡'))}
+                    </h3>
+                    <button id="admin-makeup-close" type="button" aria-label="${escapeHtml(tt('BTN_CLOSE', '關閉'))}" class="text-gray-500 hover:text-gray-800 dark:text-gray-300 dark:hover:text-white text-2xl leading-none">&times;</button>
+                </div>
+                <p class="text-sm text-gray-600 dark:text-gray-300 mb-2">${escapeHtml(tt('LABEL_EMPLOYEE', '員工'))}：<span class="font-semibold break-words">${escapeHtml(empName)}</span></p>
+                <p class="text-sm text-gray-600 dark:text-gray-300 mb-3">${escapeHtml(tt('TABLE_HEADER_DATE', '日期'))}：<span class="font-semibold">${escapeHtml(dateKey)}</span></p>
 
                 <div class="grid grid-cols-3 gap-1 mb-3 p-1 bg-gray-100 dark:bg-gray-900 rounded-lg">
-                    <button type="button" data-admin-mode="in" class="admin-makeup-mode-btn px-2 py-1 rounded text-sm font-medium transition ${isIn ? activeCls : inactiveCls}">${tt('MAKEUP_MODE_IN_ONLY', '只補上班')}</button>
-                    <button type="button" data-admin-mode="out" class="admin-makeup-mode-btn px-2 py-1 rounded text-sm font-medium transition ${isOut ? activeCls : inactiveCls}">${tt('MAKEUP_MODE_OUT_ONLY', '只補下班')}</button>
-                    <button type="button" data-admin-mode="full" class="admin-makeup-mode-btn px-2 py-1 rounded text-sm font-medium transition ${isFull ? activeCls : inactiveCls}">${tt('MAKEUP_MODE_FULL', '補全日')}</button>
+                    ${modeBtn('in', isIn, 'MAKEUP_MODE_IN_ONLY', '只補上班')}
+                    ${modeBtn('out', isOut, 'MAKEUP_MODE_OUT_ONLY', '只補下班')}
+                    ${modeBtn('full', isFull, 'MAKEUP_MODE_FULL', '補全日')}
                 </div>
 
                 <div class="space-y-3">
                     ${inputsHtml}
                     <div>
-                        <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">${tt('NOTE_LABEL', '備註（可選）')}</label>
-                        <input type="text" id="admin-makeup-note" placeholder="${tt('ADMIN_MAKEUP_NOTE_PLACEHOLDER', '補卡原因 / 員工口述')}"
-                               class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
+                        <label for="admin-makeup-note" class="${labelCls}">${escapeHtml(tt('NOTE_LABEL', '備註（可選）'))}</label>
+                        <input type="text" id="admin-makeup-note" value="${escapeHtml(vals.note)}" placeholder="${escapeHtml(tt('ADMIN_MAKEUP_NOTE_PLACEHOLDER', '補卡原因 / 員工口述'))}"
+                               class="${inputCls}">
                     </div>
                 </div>
                 <div class="mt-4 flex gap-2">
-                    <button id="admin-makeup-submit"
-                            class="flex-1 py-2 px-4 rounded-lg font-bold bg-amber-600 hover:bg-amber-700 text-white transition">
-                        ${submitText}
+                    <button id="admin-makeup-submit" type="button"
+                            class="flex-1 py-2 px-4 rounded-lg font-bold bg-amber-700 hover:bg-amber-800 text-white transition">
+                        ${escapeHtml(submitText)}
                     </button>
-                    <button id="admin-makeup-cancel"
+                    <button id="admin-makeup-cancel" type="button"
                             class="px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition">
-                        ${tt('BTN_CANCEL', '取消')}
+                        ${escapeHtml(tt('BTN_CANCEL', '取消'))}
                     </button>
                 </div>
             </div>
@@ -1208,7 +1343,10 @@ async function _openAdminMakeupModal(dateKey, targetUserId) {
     // （mode 切換會整段 re-render，attachModalA11y 內部是動態查詢，不受影響）
     const removeMakeupModal = () => modal.remove();
     const close = (typeof attachModalA11y === 'function')
-        ? attachModalA11y(modal, removeMakeupModal, { initialFocus: '.admin-makeup-mode-btn' })
+        ? attachModalA11y(modal, removeMakeupModal, {
+            initialFocus: '.admin-makeup-mode-btn[aria-pressed="true"]',
+            labelledBy: 'admin-makeup-title',
+        })
         : removeMakeupModal;
 
     // 用事件委派處理 mode 切換、cancel、submit、backdrop
@@ -1218,25 +1356,30 @@ async function _openAdminMakeupModal(dateKey, targetUserId) {
 
         const modeBtn = e.target.closest('.admin-makeup-mode-btn');
         if (modeBtn) {
+            capture();
             currentMode = modeBtn.dataset.adminMode;
             renderModal();
+            // 重畫後焦點會掉回 <body>，放回目前選中的那顆
+            const active = modal.querySelector('.admin-makeup-mode-btn[aria-pressed="true"]');
+            if (active) active.focus();
             return;
         }
 
-        if (e.target.closest('#admin-makeup-cancel')) { close(); return; }
+        if (e.target.closest('#admin-makeup-cancel') || e.target.closest('#admin-makeup-close')) { close(); return; }
 
         const submitBtn = e.target.closest('#admin-makeup-submit');
         if (!submitBtn) return;
 
-        const note = document.getElementById('admin-makeup-note')?.value || '';
+        capture();
+        const note = vals.note || '';
         const isFull = currentMode === 'full';
         const isIn = currentMode === 'in';
 
         // 時間取值與驗證
         let inTime, outTime;
         if (isFull) {
-            inTime = document.getElementById('admin-makeup-in')?.value;
-            outTime = document.getElementById('admin-makeup-out')?.value;
+            inTime = vals.in;
+            outTime = vals.out;
             if (!inTime || !outTime) {
                 showNotification(tt('MSG_FILL_PUNCH_TIMES', '請填寫上下班時間'), 'error');
                 return;
@@ -1246,12 +1389,26 @@ async function _openAdminMakeupModal(dateKey, targetUserId) {
                 return;
             }
         } else {
-            const single = document.getElementById('admin-makeup-single')?.value;
+            const single = isIn ? vals.in : vals.out;
             if (!single) {
                 showNotification(tt('MSG_FILL_TIME', '請填寫時間'), 'error');
                 return;
             }
             if (isIn) inTime = single; else outTime = single;
+        }
+
+        // 後端不收「晚於現在」的補卡時間（容許 5 分鐘）→ 先在前端擋下並說清楚
+        const limit = Date.now() + 5 * 60 * 1000;
+        const isFutureTime = (hhmm) => !!hhmm && new Date(`${dateKey}T${hhmm}:00`).getTime() > limit;
+        if (isFutureTime(inTime)) {
+            showNotification(tt('ERR_PUNCH_TIME_FUTURE', '補卡時間不能晚於現在'), 'error');
+            return;
+        }
+        if (isFutureTime(outTime)) {
+            showNotification(isFull
+                ? tt('MAKEUP_ERR_OUT_NOT_YET', '下班時間還沒到，不能先補。請改選「只補上班」。')
+                : tt('ERR_PUNCH_TIME_FUTURE', '補卡時間不能晚於現在'), 'error');
+            return;
         }
 
         submitBtn.disabled = true;
@@ -1270,7 +1427,11 @@ async function _openAdminMakeupModal(dateKey, targetUserId) {
                     action: 'adjustPunchAsAdmin', targetUserId, type: '下班',
                     datetime: outDateTime.toISOString(), note,
                 });
-                if (!r2 || !r2.ok) throw _translatedError(_errText(r2, 'ERR_MAKEUP_OUT_FAILED'));
+                if (!r2 || !r2.ok) {
+                    // 上班那筆已經寫進去了：畫面要跟上，否則管理員重送會多一筆上班卡
+                    _refreshAdminAfterMutation(targetUserId);
+                    throw _translatedError(_errText(r2, 'ERR_MAKEUP_OUT_FAILED'));
+                }
                 showNotification(tt('MSG_ADMIN_MAKEUP_SUCCESS_FULL', '代員工補卡成功（上下班共 2 筆）'), 'success');
             } else {
                 const ts = isIn ? new Date(`${dateKey}T${inTime}:00`) : new Date(`${dateKey}T${outTime}:00`);
@@ -1290,11 +1451,8 @@ async function _openAdminMakeupModal(dateKey, targetUserId) {
             }
 
             close();
-            // 清快取重 render（含 enriched 薪資快取，否則匯出 Excel 拿到補卡前舊數據）
-            if (adminCurrentDate) {
-                _invalidateAdminCaches(targetUserId);
-                renderAdminCalendar(targetUserId, adminCurrentDate).catch(console.error);
-            }
+            // 清快取重 render（含 enriched 薪資快取與當日卡片，B6）
+            _refreshAdminAfterMutation(targetUserId);
         } catch (err) {
             console.error('admin makeup 失敗:', err);
             // 只有自己丟的、已翻譯的錯誤才直接顯示；網路層原生 Error（英文 message）
@@ -1302,8 +1460,7 @@ async function _openAdminMakeupModal(dateKey, targetUserId) {
             showNotification(
                 (err && err.isTranslated) ? err.message : _tt('MSG_MAKEUP_FAILED', '補卡失敗'),
                 'error');
-            submitBtn.disabled = false;
-            renderModal(); // 還原按鈕
+            renderModal(); // 還原按鈕（已填內容在 vals 裡，不會被清掉）
         }
     });
 }
@@ -1366,7 +1523,7 @@ async function fetchAndRenderReviewRequests() {
     const isAdmin = await verifyAdminPermission();
     if (!isAdmin) {
         console.error("非管理員用戶嘗試獲取待審核請求");
-        showNotification(t("ERR_NO_PERMISSION") || "您沒有管理員權限", "error");
+        if (typeof notifyAdminDenied === 'function') notifyAdminDenied(); else showNotification(t('ERR_NO_PERMISSION'), 'error');
         return;
     }
 
@@ -1442,26 +1599,25 @@ function renderReviewRequests(requests) {
         // ✅ XSS防護：使用 DOMPurify 淨化 HTML
         const requestItemHtml = `
         <div class="flex flex-col space-y-1">
-            <div class="flex items-center justify-between w-full">
-                <div>
-                    <p class="text-sm font-semibold text-gray-800 dark:text-white">${escapeHtml(detailText)}</p>
+            <div class="flex items-start justify-between gap-2 w-full">
+                <div class="min-w-0">
+                    <p class="text-sm font-semibold text-gray-800 dark:text-white break-words">${escapeHtml(detailText)}</p>
                     <p class="text-xs text-gray-500 dark:text-gray-400"><span data-i18n="LABEL_APPLICATION_TIME">申請時間</span>：${escapeHtml(req.applicationTime || unknownText)}</p>
                     <p class="text-xs text-gray-500 dark:text-gray-400"><span data-i18n="${labelTimeKey}">${isLeaveRequest ? '請假/休假時間' : '補打卡時間'}</span>：${escapeHtml(req.targetTime || unknownText)}</p>
                 </div>
-                <span data-i18n="${badgeKey}" class="text-xs font-semibold px-2 py-1 rounded-md ${isLeaveRequest ? 'bg-orange-100 text-orange-700' : 'bg-blue-100 text-blue-700'}">${isLeaveRequest ? '請假/休假' : '補打卡'}</span>
+                <span data-i18n="${badgeKey}" class="shrink-0 whitespace-nowrap text-xs font-semibold px-2 py-1 rounded-md ${isLeaveRequest ? 'bg-orange-100 text-orange-800' : 'bg-blue-100 text-blue-800'}">${escapeHtml(_tt(badgeKey, isLeaveRequest ? '請假/休假' : '補打卡'))}</span>
             </div>
         </div>
 
-        <div class="flex items-center justify-between w-full mt-2">
-            <p
-                data-i18n-key="${escapeHtml(req.type)}"
-                class="text-sm text-indigo-600 dark:text-indigo-400 font-medium">
-            </p>
+        ${req.note ? `<p class="text-xs text-gray-600 dark:text-gray-300 break-words"><span data-i18n="ADMIN_REQ_NOTE_PREFIX">${escapeHtml(_tt('ADMIN_REQ_NOTE_PREFIX', '原因／備註：'))}</span>${escapeHtml(req.note)}</p>` : ''}
 
-            <div class="flex space-x-2">
+        <div class="flex flex-wrap items-center justify-between gap-2 w-full mt-2">
+            <p class="text-sm text-indigo-600 dark:text-indigo-400 font-medium">${escapeHtml(_adminRecordTypeLabel(req.type))}</p>
+
+            <div class="flex flex-wrap gap-2">
                 ${req.hasProof ? `<button data-i18n="BTN_VIEW_PROOF" data-proof-id="${(req.id || '').replace(/[^a-zA-Z0-9_-]/g, '')}" class="view-proof-btn px-3 py-1 rounded-md text-sm font-bold bg-purple-100 text-purple-700 hover:bg-purple-200 dark:bg-purple-800 dark:text-purple-100">📎 查看證明</button>` : ''}
                 <button data-i18n="ADMIN_APPROVE_BUTTON" data-id="${(req.id || '').replace(/[^a-zA-Z0-9_-]/g, '')}" class="approve-btn px-3 py-1 rounded-md text-sm font-bold btn-primary">核准</button>
-                <button data-i18n="ADMIN_REJECT_BUTTON" data-id="${(req.id || '').replace(/[^a-zA-Z0-9_-]/g, '')}" class="reject-btn px-3 py-1 rounded-md text-sm font-bold btn-warning">拒絕</button>
+                <button data-i18n="ADMIN_REJECT_BUTTON" data-id="${(req.id || '').replace(/[^a-zA-Z0-9_-]/g, '')}" class="reject-btn px-3 py-1 rounded-md text-sm font-bold text-white bg-orange-700 hover:bg-orange-800">拒絕</button>
             </div>
         </div>
     `;
@@ -1569,7 +1725,7 @@ async function handleReviewAction(button, id, action) {
     // 🌟 驗證管理員權限
     const isAdmin = await verifyAdminPermission();
     if (!isAdmin) {
-        showNotification(t("ERR_NO_PERMISSION") || "您沒有管理員權限", "error");
+        if (typeof notifyAdminDenied === 'function') notifyAdminDenied(); else showNotification(t('ERR_NO_PERMISSION'), 'error');
         return;
     }
 
@@ -1594,7 +1750,7 @@ async function handleReviewAction(button, id, action) {
         const input = await showReasonDialog({
             titleKey: 'ENTER_REJECTION_REASON',
             titleFallback: '請輸入退回原因（員工會看到，可留空）',
-            detail: [request.name || '', request.type || '', request.targetTime || '']
+            detail: [request.name || '', _adminRecordTypeLabel(request.type), request.targetTime || '']
                 .filter(Boolean).join(' · '),
         });
         if (input === null) {
@@ -1682,36 +1838,7 @@ async function loadEmployeeList() {
             // 讓 admin 能在 App 內選取他們並於員工設定頁「重新啟用」（免進 Firestore Console）。
             // 這同時解掉 onboarding 死鎖：verifySession 擋非啟用帳號後，新員工
             // （LINE 首次登入預設「未啟用」）必須能在選單中被選到才有路徑可啟用。
-            const activeEmployees = employees.filter((e) => (e.status || '啟用') === '啟用');
-            const inactiveEmployees = employees.filter((e) => (e.status || '啟用') !== '啟用');
-
-            // ✅ XSS防護：使用 DOM API 代替 innerHTML
-            adminSelectEmployeeMgmt.replaceChildren();
-            const mgmtOption0 = document.createElement('option');
-            mgmtOption0.value = '';
-            mgmtOption0.textContent = t('OPT_SELECT_EMPLOYEE') || '-- 請選擇一位員工 --';
-            adminSelectEmployeeMgmt.appendChild(mgmtOption0);
-
-            activeEmployees.forEach(employee => {
-                const option = document.createElement('option');
-                option.value = employee.userId;
-                option.textContent = `${ employee.name } (${ employee.userId.substring(0, 8) }...)`;
-                adminSelectEmployeeMgmt.appendChild(option);
-            });
-
-            if (inactiveEmployees.length > 0) {
-                const group = document.createElement('optgroup');
-                group.label = t('OPTGROUP_INACTIVE_EMPLOYEES') || '停用 / 已離職員工';
-                inactiveEmployees.forEach(employee => {
-                    const option = document.createElement('option');
-                    option.value = employee.userId;
-                    const st = employee.status ? `（${employee.status}）` : '';
-                    option.textContent = `${ employee.name } (${ employee.userId.substring(0, 8) }...)${st}`;
-                    group.appendChild(option);
-                });
-                adminSelectEmployeeMgmt.appendChild(group);
-                debugLog(`員工選單：${activeEmployees.length} 位啟用 + ${inactiveEmployees.length} 位停用/離職（可於設定頁重新啟用）`);
-            }
+            _adminPopulateEmployeeSelect(employees, adminSelectedUserId || '');
         } else {
             // U-M8：data.message 是後端英文原文，data.code 是代碼，都不能直接顯示
             console.error("載入員工列表時 API 回傳失敗:", data?.code || '');
@@ -1745,11 +1872,273 @@ function setupRequestToggle() {
         } else {
             toggleButton.classList.remove('rotate-180');
         }
+        toggleButton.setAttribute('aria-expanded', contentDiv.classList.contains('hidden') ? 'false' : 'true');
     }
 
     toggleButton.addEventListener('click', toggleCollapse);
 }
 
+
+/** 員工狀態（後端存中文）→ 目前語言 */
+function _adminEmployeeStatusLabel(status) {
+    const KEY = {
+        '啟用': 'STATUS_ENABLED', '停用': 'ADMIN_EMP_STATUS_DISABLED',
+        '已離職': 'ADMIN_EMP_STATUS_RESIGNED', '未啟用': 'EMPLOYEE_STATUS_INACTIVE',
+    };
+    return KEY[status] ? _tt(KEY[status], status) : String(status || '');
+}
+
+/**
+ * B17：開關要有自己的名稱。UIComponentGenerator 產生的 checkbox 被包在只含
+ * 「啟用 / 關閉」文字的 <label> 裡，讀屏只會念「啟用，核取方塊」，聽不出是哪個設定。
+ */
+function _adminLabelToggle(wrapper, id, labelText) {
+    const cb = wrapper.querySelector(`#${id}`);
+    if (cb) {
+        cb.setAttribute('role', 'switch');
+        cb.setAttribute('aria-label', labelText);
+    }
+    const lab = wrapper.querySelector('.setting-label');
+    if (lab) lab.htmlFor = id;
+}
+
+/**
+ * 重填員工下拉選單（啟用的在上面；停用 / 未啟用 / 已離職放進 optgroup 並標註狀態）。
+ * B13：狀態一變就重填，選單上的「（停用）」才會即時出現 / 消失。
+ * @param {Array} employees
+ * @param {string} [selectedId] 重填後要維持選中的員工
+ */
+function _adminPopulateEmployeeSelect(employees, selectedId) {
+    const activeEmployees = employees.filter((e) => (e.status || '啟用') === '啟用');
+    const inactiveEmployees = employees.filter((e) => (e.status || '啟用') !== '啟用');
+
+    // ✅ XSS防護：使用 DOM API 代替 innerHTML
+    adminSelectEmployeeMgmt.replaceChildren();
+    const mgmtOption0 = document.createElement('option');
+    mgmtOption0.value = '';
+    mgmtOption0.textContent = t('OPT_SELECT_EMPLOYEE') || '-- 請選擇一位員工 --';
+    adminSelectEmployeeMgmt.appendChild(mgmtOption0);
+
+    const optionOf = (employee, withStatus) => {
+        const option = document.createElement('option');
+        option.value = employee.userId;
+        const st = (withStatus && employee.status) ? `（${_adminEmployeeStatusLabel(employee.status)}）` : '';
+        option.textContent = `${employee.name} (${employee.userId.substring(0, 8)}...)${st}`;
+        return option;
+    };
+    activeEmployees.forEach((employee) => adminSelectEmployeeMgmt.appendChild(optionOf(employee, false)));
+
+    if (inactiveEmployees.length > 0) {
+        const group = document.createElement('optgroup');
+        group.label = t('OPTGROUP_INACTIVE_EMPLOYEES') || '停用 / 已離職員工';
+        inactiveEmployees.forEach((employee) => group.appendChild(optionOf(employee, true)));
+        adminSelectEmployeeMgmt.appendChild(group);
+        debugLog(`員工選單：${activeEmployees.length} 位啟用 + ${inactiveEmployees.length} 位停用/離職（可於設定頁重新啟用）`);
+    }
+    if (selectedId) adminSelectEmployeeMgmt.value = selectedId;
+}
+
+/**
+ * 畫「員工詳情」：頭像 / 姓名 / 年資・入職・狀態 / 三個開關 / 離職按鈕。
+ * B13：選員工、標記離職、切換啟用狀態後都走這裡，一律以員工資料為準重畫，
+ * 各處的狀態文字才不會互相打架。不碰薪資表單（避免洗掉還沒存的修改）。
+ * @param {object|null} employee
+ */
+function _adminRenderEmployeeDetail(employee) {
+    if (employee) {
+        // 修正屬性名稱：src 和您的資料屬性
+        mgmtEmployeeName.textContent = employee.name;
+        //mgmtEmployeeId.textContent = employee.userId;
+        const joinTimeSource = employee.firstLoginTime;
+        const naText = t('VALUE_NA') || 'N/A';
+        let seniorityText = naText;
+        let joinDateText = naText;
+
+        // 防 Invalid Date：缺值或解析失敗均顯示 N/A，不嘗試 toLocaleDateString
+        const joinDate = joinTimeSource ? new Date(joinTimeSource) : null;
+        const hasValidJoinDate = joinDate && !isNaN(joinDate.getTime());
+
+        if (hasValidJoinDate) {
+            // 假設 currentLang 已經定義 (在 state.js 中)
+            const formattedDate = joinDate.toLocaleDateString(currentLang, {
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit'
+            });
+            // B29：入職日期只顯示日期（原本連時分秒都印出來）
+            joinDateText = formattedDate;
+            const today = new Date();
+
+            // 計算總月份數 (更精確的年資計算方法)
+            const totalMonths = (today.getFullYear() - joinDate.getFullYear()) * 12 + (today.getMonth() - joinDate.getMonth());
+
+            let years = Math.floor(totalMonths / 12);
+            let months = totalMonths % 12;
+
+            // 如果當前日期比入職日期的當月日期早，則月份減一
+            if (today.getDate() < joinDate.getDate()) {
+                months--;
+                if (months < 0) {
+                    months += 12;
+                    years--;
+                }
+            }
+
+            seniorityText = '';
+            if (years > 0) seniorityText += `${ years } ${ t("YEAR") || '年' } `;
+            // 只有當月份 > 0 或者總年資不到一年時才顯示月份
+            if (months > 0 || (years === 0 && months === 0)) seniorityText += `${ months } ${ t("MONTH") || '個月' } `;
+            seniorityText = seniorityText.trim() || naText;
+        }
+
+        // P2-3 優化：動態生成 Info Items
+        const infoContainer = document.getElementById('employee-info-container');
+        if (infoContainer) {
+            infoContainer.replaceChildren();
+
+            // 年資 Info Item
+            const seniorityItem = UIComponentGenerator.createInfoItem({
+                icon: 'fa-crown',
+                label: t('SENIORITY') || '年資',
+                value: seniorityText,
+                colorScheme: 'yellow',
+                i18nKey: 'SENIORITY'
+            });
+            infoContainer.appendChild(seniorityItem);
+
+            // 入職日期 Info Item
+            const joinDateItem = UIComponentGenerator.createInfoItem({
+                icon: 'far fa-calendar-alt',
+                label: t('JOIN_DATE') || '入職日期',
+                value: joinDateText,
+                colorScheme: 'blue',
+                i18nKey: 'JOIN_DATE'
+            });
+            infoContainer.appendChild(joinDateItem);
+
+            // 職務狀態 Info Item
+            // B10 / B13：不寫死「正式員工」；離職 / 停用 / 未啟用時直接顯示該狀態
+            const positionText = (employee.status || '啟用') === '啟用'
+                ? (employee.position || _tt('ADMIN_POSITION_REGULAR', '正式員工'))
+                : _adminEmployeeStatusLabel(employee.status);
+            const positionItem = UIComponentGenerator.createInfoItem({
+                icon: 'fa-briefcase',
+                label: t('EMPLOYEE_TYPE') || '職務狀態',
+                value: positionText,
+                colorScheme: 'indigo',
+                i18nKey: 'EMPLOYEE_TYPE'
+            });
+            infoContainer.appendChild(positionItem);
+        }
+
+        // B23：沒有頭像（或網址失效）用預設頭像，不要顯示破圖
+        const fallbackAvatar = (typeof DEFAULT_AVATAR_SRC !== 'undefined') ? DEFAULT_AVATAR_SRC : '';
+        mgmtEmployeeAvatar.onerror = () => {
+            mgmtEmployeeAvatar.onerror = null;
+            if (fallbackAvatar) mgmtEmployeeAvatar.src = fallbackAvatar;
+        };
+        mgmtEmployeeAvatar.src = employee.picture || fallbackAvatar;
+        mgmtEmployeeAvatar.alt = employee.name || '';
+
+        // P2-3 優化：動態生成 Toggle 設定項
+        const settingsContainer = document.getElementById('employee-settings-container');
+        if (settingsContainer) {
+            settingsContainer.replaceChildren();
+
+            // 管理員權限 Toggle（修：用 isAdmin 取代 position）
+            const isCurrentlyAdmin = employee.isAdmin === true || employee.dept === "管理員";
+            const adminToggle = UIComponentGenerator.createToggleSetting({
+                id: 'toggle-admin',
+                label: t('IS_ADMIN') || '管理員權限',
+                checked: isCurrentlyAdmin,
+                colorScheme: 'yellow',
+                statusText: { on: _tt('STATUS_ENABLED', '啟用'), off: _tt('STATUS_DISABLED', '關閉') },
+                i18nKey: 'IS_ADMIN',
+                onchange: (e) => toggleAdminStatus(currentManagingEmployee.userId, e.target.checked, e.target)
+            });
+            _adminLabelToggle(adminToggle, 'toggle-admin', t('IS_ADMIN') || '管理員權限');
+            settingsContainer.appendChild(adminToggle);
+
+            // 帳號啟用狀態 Toggle
+            const activeToggle = UIComponentGenerator.createToggleSetting({
+                id: 'toggle-active',
+                label: t('ACCOUNT_STATUS') || '帳號啟用狀態',
+                checked: employee.status === "啟用",
+                colorScheme: 'green',
+                statusText: { on: _tt('STATUS_ENABLED', '啟用'), off: _tt('STATUS_DISABLED', '關閉') },
+                i18nKey: 'ACCOUNT_STATUS',
+                onchange: (e) => toggleAccountStatus(currentManagingEmployee.userId, e.target.checked, e.target)
+            });
+            _adminLabelToggle(activeToggle, 'toggle-active', t('ACCOUNT_STATUS') || '帳號啟用狀態');
+            settingsContainer.appendChild(activeToggle);
+
+            // LINE 漏打卡提醒 Toggle（opt-in：缺值 = 關；員工端也能自己開）
+            const reminderToggle = UIComponentGenerator.createToggleSetting({
+                id: 'toggle-punch-reminder',
+                label: t('PUNCH_REMINDER') || 'LINE 漏打卡提醒',
+                checked: employee.punchReminder === true,
+                colorScheme: 'blue',
+                statusText: { on: _tt('STATUS_ENABLED', '啟用'), off: _tt('STATUS_DISABLED', '關閉') },
+                i18nKey: 'PUNCH_REMINDER',
+                onchange: (e) => togglePunchReminder(currentManagingEmployee.userId, e.target.checked, e.target)
+            });
+            _adminLabelToggle(reminderToggle, 'toggle-punch-reminder', t('PUNCH_REMINDER') || 'LINE 漏打卡提醒');
+            settingsContainer.appendChild(reminderToggle);
+
+            // 員工離職按鈕（軟刪除：status='已離職'，attendance 紀錄保留）
+            // 已離職員工：顯示「重新啟用」提示；其他：顯示「標記為離職」紅色按鈕
+            const resignWrapper = document.createElement('div');
+            resignWrapper.className = 'mt-3 pt-3 border-t border-gray-200 dark:border-gray-700';
+            if (employee.status === '已離職') {
+                const resignedDate = _adminToDateSafe(employee.resignedAt);
+                const resignedAt = resignedDate ? resignedDate.toLocaleDateString(currentLang || 'zh-TW') : '';
+                // U-L5：硬編中文改走 i18n，{date} 由前端代入（可空）
+                const resignedNoticeTpl = _tt(
+                    'ADMIN_EMPLOYEE_RESIGNED_NOTICE',
+                    '此員工已標記為「已離職」{date}。如需重新啟用，請開啟上方「帳號啟用狀態」。');
+                const resignedNotice = resignedNoticeTpl
+                    .replace('{date}', resignedAt ? `（${resignedAt}）` : '');
+                resignWrapper.innerHTML = DOMPurify.sanitize(
+                    `<p class="text-sm text-gray-600 dark:text-gray-400">
+                        <i class="fas fa-info-circle mr-1"></i>
+                        ${escapeHtml(resignedNotice)}
+                    </p>`
+                );
+            } else {
+                const resignBtn = document.createElement('button');
+                resignBtn.type = 'button';
+                resignBtn.id = 'btn-resign-employee';
+                resignBtn.className =
+                    'w-full px-4 py-2 text-sm font-medium text-red-700 dark:text-red-300 ' +
+                    'bg-red-50 dark:bg-red-900/30 hover:bg-red-100 dark:hover:bg-red-900/50 ' +
+                    'border border-red-300 dark:border-red-700 rounded-lg transition';
+                resignBtn.innerHTML = DOMPurify.sanitize(
+                    `<i class="fas fa-user-slash mr-2"></i>${t('BTN_MARK_RESIGNED')}`);
+                resignBtn.addEventListener('click', () =>
+                    handleResignEmployee(currentManagingEmployee.userId, employee.name || '')
+                );
+                resignWrapper.appendChild(resignBtn);
+                const hint = document.createElement('p');
+                hint.className = 'mt-1 text-xs text-gray-500 dark:text-gray-400';
+                hint.textContent = t('HINT_MARK_RESIGNED');
+                resignWrapper.appendChild(hint);
+            }
+            settingsContainer.appendChild(resignWrapper);
+
+            // 更新全域參考（以兼容舊代碼）
+            toggleAdmin = document.getElementById('toggle-admin');
+            toggleActive = document.getElementById('toggle-active');
+        }
+
+        employeeDetailCard.style.display = 'block';
+        mgmtPlaceholder.style.display = 'none';
+
+    } else {
+        // 處理未選擇或找不到的情況
+        employeeDetailCard.style.display = 'none';
+        mgmtPlaceholder.style.display = 'block';
+    }
+}
 
 /**
  * 統一管理員頁面事件的綁定
@@ -1759,7 +2148,23 @@ function initAdminEvents() {
     // 一個 select 觸發：員工資料設定卡 + 員工日曆卡 + 後續所有 dashboard 卡
     adminSelectEmployeeMgmt.addEventListener('change', async (e) => {
         const selectedUserId = e.target.value;
+
+        // B15：薪資表單改了還沒存就換員工 → 先問一次；取消就把選單切回原本那位
+        const prevUserId = adminSelectedUserId || '';
+        if (selectedUserId !== prevUserId && _adminIsSalaryFormDirty()) {
+            const leave = await showConfirmDialog(
+                t('ADMIN_CONFIRM_DISCARD_SALARY', { name: _adminEmployeeName(prevUserId) }),
+                { variant: 'warning' });
+            if (!leave) {
+                e.target.value = prevUserId;
+                return;
+            }
+        }
+
         const employee = allEmployeeList.find(emp => emp.userId === selectedUserId);
+
+        // B4：上一位員工的「當日打卡紀錄」卡片（與開著的編輯 / 代補卡彈窗）先收掉
+        if (selectedUserId !== prevUserId) _resetAdminDailyRecords();
 
         // 全域 state（給其他模組用）
         adminSelectedUserId = selectedUserId || null;
@@ -1798,195 +2203,9 @@ function initAdminEvents() {
             renderEmployeePunchTable(null);
         }
 
-        if (employee) {
-            // 修正屬性名稱：src 和您的資料屬性
-            mgmtEmployeeName.textContent = employee.name;
-            //mgmtEmployeeId.textContent = employee.userId;
-            const joinTimeSource = employee.firstLoginTime;
-            const naText = t('VALUE_NA') || 'N/A';
-            let seniorityText = naText;
-            let joinDateText = naText;
-
-            // 防 Invalid Date：缺值或解析失敗均顯示 N/A，不嘗試 toLocaleDateString
-            const joinDate = joinTimeSource ? new Date(joinTimeSource) : null;
-            const hasValidJoinDate = joinDate && !isNaN(joinDate.getTime());
-
-            if (hasValidJoinDate) {
-                // 假設 currentLang 已經定義 (在 state.js 中)
-                const formattedDate = joinDate.toLocaleDateString(currentLang, {
-                    year: 'numeric',
-                    month: '2-digit',
-                    day: '2-digit'
-                });
-                const formattedTime = joinDate.toLocaleTimeString(currentLang, {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    second: '2-digit',
-                    hour12: false // 使用 24 小時制
-                });
-                joinDateText = `${ formattedDate } ${ formattedTime } `;
-                const today = new Date();
-
-                // 計算總月份數 (更精確的年資計算方法)
-                const totalMonths = (today.getFullYear() - joinDate.getFullYear()) * 12 + (today.getMonth() - joinDate.getMonth());
-
-                let years = Math.floor(totalMonths / 12);
-                let months = totalMonths % 12;
-
-                // 如果當前日期比入職日期的當月日期早，則月份減一
-                if (today.getDate() < joinDate.getDate()) {
-                    months--;
-                    if (months < 0) {
-                        months += 12;
-                        years--;
-                    }
-                }
-
-                seniorityText = '';
-                if (years > 0) seniorityText += `${ years } ${ t("YEAR") || '年' } `;
-                // 只有當月份 > 0 或者總年資不到一年時才顯示月份
-                if (months > 0 || (years === 0 && months === 0)) seniorityText += `${ months } ${ t("MONTH") || '個月' } `;
-                seniorityText = seniorityText.trim() || naText;
-            }
-
-            // P2-3 優化：動態生成 Info Items
-            const infoContainer = document.getElementById('employee-info-container');
-            if (infoContainer) {
-                infoContainer.replaceChildren();
-
-                // 年資 Info Item
-                const seniorityItem = UIComponentGenerator.createInfoItem({
-                    icon: 'fa-crown',
-                    label: t('SENIORITY') || '年資',
-                    value: seniorityText,
-                    colorScheme: 'yellow',
-                    i18nKey: 'SENIORITY'
-                });
-                infoContainer.appendChild(seniorityItem);
-
-                // 入職日期 Info Item
-                const joinDateItem = UIComponentGenerator.createInfoItem({
-                    icon: 'far fa-calendar-alt',
-                    label: t('JOIN_DATE') || '入職日期',
-                    value: joinDateText,
-                    colorScheme: 'blue',
-                    i18nKey: 'JOIN_DATE'
-                });
-                infoContainer.appendChild(joinDateItem);
-
-                // 職務狀態 Info Item
-                const positionText = employee.position || '正式員工';
-                const positionItem = UIComponentGenerator.createInfoItem({
-                    icon: 'fa-briefcase',
-                    label: t('EMPLOYEE_TYPE') || '職務狀態',
-                    value: positionText,
-                    colorScheme: 'indigo',
-                    i18nKey: 'EMPLOYEE_TYPE'
-                });
-                infoContainer.appendChild(positionItem);
-            }
-
-            mgmtEmployeeAvatar.src = employee.picture || '預設頭像 URL';
-            // 薪資 UI 已移除，待重新設計後重建
-
-            // P2-3 優化：動態生成 Toggle 設定項
-            const settingsContainer = document.getElementById('employee-settings-container');
-            if (settingsContainer) {
-                settingsContainer.replaceChildren();
-
-                // 管理員權限 Toggle（修：用 isAdmin 取代 position）
-                const isCurrentlyAdmin = employee.isAdmin === true || employee.dept === "管理員";
-                const adminToggle = UIComponentGenerator.createToggleSetting({
-                    id: 'toggle-admin',
-                    label: t('IS_ADMIN') || '管理員權限',
-                    checked: isCurrentlyAdmin,
-                    colorScheme: 'yellow',
-                    statusText: { on: _tt('STATUS_ENABLED', '啟用'), off: _tt('STATUS_DISABLED', '關閉') },
-                    i18nKey: 'IS_ADMIN',
-                    onchange: (e) => toggleAdminStatus(currentManagingEmployee.userId, e.target.checked, e.target)
-                });
-                settingsContainer.appendChild(adminToggle);
-
-                // 帳號啟用狀態 Toggle
-                const activeToggle = UIComponentGenerator.createToggleSetting({
-                    id: 'toggle-active',
-                    label: t('ACCOUNT_STATUS') || '帳號啟用狀態',
-                    checked: employee.status === "啟用",
-                    colorScheme: 'green',
-                    statusText: { on: _tt('STATUS_ENABLED', '啟用'), off: _tt('STATUS_DISABLED', '關閉') },
-                    i18nKey: 'ACCOUNT_STATUS',
-                    onchange: (e) => toggleAccountStatus(currentManagingEmployee.userId, e.target.checked, e.target)
-                });
-                settingsContainer.appendChild(activeToggle);
-
-                // LINE 漏打卡提醒 Toggle（opt-in：缺值 = 關；員工端也能自己開）
-                const reminderToggle = UIComponentGenerator.createToggleSetting({
-                    id: 'toggle-punch-reminder',
-                    label: t('PUNCH_REMINDER') || 'LINE 漏打卡提醒',
-                    checked: employee.punchReminder === true,
-                    colorScheme: 'blue',
-                    statusText: { on: _tt('STATUS_ENABLED', '啟用'), off: _tt('STATUS_DISABLED', '關閉') },
-                    i18nKey: 'PUNCH_REMINDER',
-                    onchange: (e) => togglePunchReminder(currentManagingEmployee.userId, e.target.checked, e.target)
-                });
-                settingsContainer.appendChild(reminderToggle);
-
-                // 員工離職按鈕（軟刪除：status='已離職'，attendance 紀錄保留）
-                // 已離職員工：顯示「重新啟用」提示；其他：顯示「標記為離職」紅色按鈕
-                const resignWrapper = document.createElement('div');
-                resignWrapper.className = 'mt-3 pt-3 border-t border-gray-200 dark:border-gray-700';
-                if (employee.status === '已離職') {
-                    const resignedAt = employee.resignedAt
-                        ? new Date(employee.resignedAt).toLocaleDateString('zh-TW')
-                        : '';
-                    // U-L5：硬編中文改走 i18n，{date} 由前端代入（可空）
-                    const resignedNoticeTpl = _tt(
-                        'ADMIN_EMPLOYEE_RESIGNED_NOTICE',
-                        '此員工已標記為「已離職」{date}。如需重新啟用，請開啟上方「帳號啟用狀態」。');
-                    const resignedNotice = resignedNoticeTpl
-                        .replace('{date}', resignedAt ? `（${resignedAt}）` : '');
-                    resignWrapper.innerHTML = DOMPurify.sanitize(
-                        `<p class="text-sm text-gray-600 dark:text-gray-400">
-                            <i class="fas fa-info-circle mr-1"></i>
-                            ${escapeHtml(resignedNotice)}
-                        </p>`
-                    );
-                } else {
-                    const resignBtn = document.createElement('button');
-                    resignBtn.type = 'button';
-                    resignBtn.id = 'btn-resign-employee';
-                    resignBtn.className =
-                        'w-full px-4 py-2 text-sm font-medium text-red-700 dark:text-red-300 ' +
-                        'bg-red-50 dark:bg-red-900/30 hover:bg-red-100 dark:hover:bg-red-900/50 ' +
-                        'border border-red-300 dark:border-red-700 rounded-lg transition';
-                    resignBtn.innerHTML = DOMPurify.sanitize(
-                        `<i class="fas fa-user-slash mr-2"></i>${t('BTN_MARK_RESIGNED')}`);
-                    resignBtn.addEventListener('click', () =>
-                        handleResignEmployee(currentManagingEmployee.userId, employee.name || '')
-                    );
-                    resignWrapper.appendChild(resignBtn);
-                    const hint = document.createElement('p');
-                    hint.className = 'mt-1 text-xs text-gray-500 dark:text-gray-400';
-                    hint.textContent = t('HINT_MARK_RESIGNED');
-                    resignWrapper.appendChild(hint);
-                }
-                settingsContainer.appendChild(resignWrapper);
-
-                // 更新全域參考（以兼容舊代碼）
-                toggleAdmin = document.getElementById('toggle-admin');
-                toggleActive = document.getElementById('toggle-active');
-            }
-
-            employeeDetailCard.style.display = 'block';
-            mgmtPlaceholder.style.display = 'none';
-
-            // Phase L7：填薪資設定表單
-            _fillSalaryProfileForm(employee);
-        } else {
-            // 處理未選擇或找不到的情況
-            employeeDetailCard.style.display = 'none';
-            mgmtPlaceholder.style.display = 'block';
-        }
+        _adminRenderEmployeeDetail(employee);
+        // Phase L7：填薪資設定表單（只在選員工時填；狀態重畫不重填，以免洗掉未存的修改）
+        if (employee) _fillSalaryProfileForm(employee);
 
         // Phase L0：跨 tab 共用員工選擇 → 同步顯示員工設定內容
         syncEmployeeSettingsVisibility();
@@ -1995,6 +2214,7 @@ function initAdminEvents() {
     // 2. 處理月份切換事件
     adminPrevMonthBtn.addEventListener('click', () => {
         adminCurrentDate.setMonth(adminCurrentDate.getMonth() - 1);
+        _resetAdminDailyRecords();   // B4：換月份後卡片上的日期已不在畫面上
         if (adminSelectedUserId) {
             renderAdminCalendar(adminSelectedUserId, adminCurrentDate);
             renderEmployeeKpi(adminSelectedUserId, adminCurrentDate).catch(console.error);
@@ -2005,6 +2225,7 @@ function initAdminEvents() {
 
     adminNextMonthBtn.addEventListener('click', () => {
         adminCurrentDate.setMonth(adminCurrentDate.getMonth() + 1);
+        _resetAdminDailyRecords();   // B4
         if (adminSelectedUserId) {
             renderAdminCalendar(adminSelectedUserId, adminCurrentDate);
             renderEmployeeKpi(adminSelectedUserId, adminCurrentDate).catch(console.error);
@@ -2049,13 +2270,6 @@ function initAdminEvents() {
     // 🌟 修正點 (問題1.1)：在新增地點前驗證管理員權限
     // 🌟 修正點 (問題8.6)：添加確認對話框
     addLocationBtn.addEventListener('click', async () => {
-        // 驗證管理員權限
-        const isAdmin = await verifyAdminPermission();
-        if (!isAdmin) {
-            showNotification(t("ERR_NO_PERMISSION") || "您沒有管理員權限", "error");
-            return;
-        }
-
         const name = locationName.value; // 假設您有宣告 locationName
         const lat = locationLatInput.value;
         const lng = locationLngInput.value;
@@ -2067,18 +2281,27 @@ function initAdminEvents() {
 
         // 編輯模式：清單「修改」會把 doc id 填進 #editing-location-id，此時改走 updateLocation
         const editingId = _editingLocationId();
+        // 修復：取出 radius slider 的值傳給後端（後端已支援，但前端原本沒帶）
+        const radiusSliderEl = document.getElementById('location-radius-slider');
+        const radiusVal = radiusSliderEl ? Number(radiusSliderEl.value) || 100 : 100;
+
+        // B25：確認框先出來（原本要等 checkSession 來回一趟才出現，按了像沒反應）；
+        // B24：確認框寫出打卡範圍，半徑設錯當場看得到。
         const confirmMsg = editingId
-            ? t('CONFIRM_UPDATE_LOCATION', { name: name })
-            : t('CONFIRM_ADD_LOCATION', { name: name });
+            ? t('ADMIN_CONFIRM_UPDATE_LOCATION', { name: name, radius: radiusVal })
+            : t('ADMIN_CONFIRM_ADD_LOCATION', { name: name, radius: radiusVal });
         const confirmed = await showConfirmDialog(confirmMsg);
 
         if (!confirmed) {
             return; // 用戶取消操作
         }
 
-        // 修復：取出 radius slider 的值傳給後端（後端已支援，但前端原本沒帶）
-        const radiusSliderEl = document.getElementById('location-radius-slider');
-        const radiusVal = radiusSliderEl ? Number(radiusSliderEl.value) || 100 : 100;
+        // 權限驗證放在確認之後（後端仍會再擋一次，這裡只是提早給明確訊息）
+        const isAdmin = await verifyAdminPermission();
+        if (!isAdmin) {
+            if (typeof notifyAdminDenied === 'function') notifyAdminDenied(); else showNotification(t('ERR_NO_PERMISSION'), 'error');
+            return;
+        }
 
         try {
             const payload = {
@@ -2158,14 +2381,14 @@ function initAdminEvents() {
  */
 async function _setEmployeeStatusField(userId, field, value, checkbox, updates, confirmMsg) {
     if (!userId) {
-        if (checkbox) checkbox.checked = !value;
+        _adminRollbackToggle(checkbox, !value);
         return;
     }
     // 授權/停用是敏感操作 → 二次確認；取消則還原開關
     if (confirmMsg) {
         const ok = await showConfirmDialog(confirmMsg);
         if (!ok) {
-            if (checkbox) checkbox.checked = !value;
+            _adminRollbackToggle(checkbox, !value);
             return;
         }
     }
@@ -2187,26 +2410,52 @@ async function _setEmployeeStatusField(userId, field, value, checkbox, updates, 
             // 員工列表已變更，清快取讓下次 loadEmployeeList 重新拿
             cacheManager.invalidate('employeeList');
             showNotification(t('MSG_EMPLOYEE_STATUS_UPDATED') || '更新成功', 'success');
+            // B13：啟用狀態變了 → 下拉選單的「（停用）」、職務狀態、離職提示 / 離職鈕都要跟著變
+            if (field === 'active') _adminRerenderEmployeeStatusUI(userId);
         } else {
             showNotification(_errText(res, 'MSG_EMPLOYEE_STATUS_UPDATE_FAILED'), 'error');
-            if (checkbox) checkbox.checked = !value; // rollback
+            _adminRollbackToggle(checkbox, !value);
         }
     } catch (err) {
         console.error('setEmployeeStatus 失敗：', err);
         showNotification(t('NETWORK_ERROR') || '網路錯誤', 'error');
-        if (checkbox) checkbox.checked = !value; // rollback
+        _adminRollbackToggle(checkbox, !value);
     } finally {
         if (checkbox) checkbox.disabled = false;
     }
 }
 
 /**
+ * B13：開關還原時，旁邊的「啟用 / 關閉」文字要一起還原
+ * （那段文字只在 change 事件更新，直接改 checked 不會觸發）。
+ */
+function _adminRollbackToggle(checkbox, checked) {
+    if (!checkbox) return;
+    checkbox.checked = checked;
+    const statusEl = document.getElementById(`${checkbox.id}-status`);
+    if (statusEl) statusEl.textContent = checked ? _tt('STATUS_ENABLED', '啟用') : _tt('STATUS_DISABLED', '關閉');
+}
+
+/**
+ * B13：員工啟用 / 離職狀態改變後，以員工資料為準重畫所有顯示狀態的地方
+ * （下拉選單標註、職務狀態、三個開關、離職提示或離職鈕）。不重抓月曆、不動薪資表單。
+ */
+function _adminRerenderEmployeeStatusUI(userId) {
+    _adminPopulateEmployeeSelect(allEmployeeList || [], adminSelectedUserId || '');
+    if (adminSelectedUserId !== userId) return;
+    const emp = (allEmployeeList || []).find((e) => e && e.userId === userId) || currentManagingEmployee;
+    _adminRenderEmployeeDetail(emp);
+}
+
+/**
  * 切換管理員權限
  */
 async function toggleAdminStatus(userId, value, checkbox) {
+    // B24：確認框寫出是哪一位（原本只寫「此員工」）
+    const name = _adminEmployeeName(userId);
     const confirmMsg = value
-        ? (t('CONFIRM_GRANT_ADMIN') || '確定要將此員工設為「管理員」？對方將擁有完整管理權限。')
-        : (t('CONFIRM_REVOKE_ADMIN') || '確定要移除此員工的管理員權限？');
+        ? t('ADMIN_CONFIRM_GRANT_ADMIN', { name })
+        : t('ADMIN_CONFIRM_REVOKE_ADMIN', { name });
     return _setEmployeeStatusField(userId, 'isAdmin', value, checkbox, {
         isAdmin: value,
         dept: value ? '管理員' : '一般員工',
@@ -2220,9 +2469,9 @@ async function toggleAccountStatus(userId, value, checkbox) {
     const confirmMsg = value
         ? (t('CONFIRM_ENABLE_ACCOUNT') || '確定要啟用此帳號？')
         : (t('CONFIRM_DISABLE_ACCOUNT') || '確定要停用此帳號？停用後對方將無法登入與打卡。');
-    return _setEmployeeStatusField(userId, 'active', value, checkbox, {
-        status: value ? '啟用' : '停用',
-    }, confirmMsg);
+    // 重新啟用會清掉離職日（後端同步清 resignedAt）
+    const updates = value ? { status: '啟用', resignedAt: null } : { status: '停用' };
+    return _setEmployeeStatusField(userId, 'active', value, checkbox, updates, confirmMsg);
 }
 
 /**
@@ -2276,10 +2525,8 @@ async function handleResignEmployee(userId, employeeName) {
             }
             cacheManager.invalidate('employeeList');
             showNotification(t('MSG_EMPLOYEE_RESIGNED', { name }), 'success');
-            // 觸發員工選擇器的 change 事件 → 重新 render 詳情卡（按鈕會變成「已離職」提示）
-            if (adminSelectEmployeeMgmt) {
-                adminSelectEmployeeMgmt.dispatchEvent(new Event('change'));
-            }
+            // B13：重畫所有顯示狀態的地方（下拉標註、職務狀態、開關、離職提示）
+            _adminRerenderEmployeeStatusUI(userId);
         } else {
             showNotification(_errText(res, 'MSG_RESIGN_FAILED'), 'error');
         }
@@ -2521,6 +2768,20 @@ function _fillSalaryProfileForm(employee) {
     if (customInsuredEl) customInsuredEl.value = employee.customInsuredSalary || 0;
 
     _refreshSalaryPreview();
+    _adminSalaryFormBaseline = _adminSalaryFormSnapshot();   // B15：之後跟這份比，就知道有沒有未存的修改
+}
+
+/** B15：薪資表單目前的內容（所有欄位的值 / 勾選狀態）串成字串，用來比對是否改過 */
+let _adminSalaryFormBaseline = null;
+function _adminSalaryFormSnapshot() {
+    const form = document.getElementById('form-salary-profile');
+    if (!form) return '';
+    return Array.from(form.querySelectorAll('input, select'))
+        .map((el) => `${el.id}=${(el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value}`)
+        .join('|');
+}
+function _adminIsSalaryFormDirty() {
+    return _adminSalaryFormBaseline !== null && !!adminSelectedUserId && _adminSalaryFormSnapshot() !== _adminSalaryFormBaseline;
 }
 
 /**
@@ -2605,6 +2866,7 @@ async function handleSalaryProfileSubmit(e) {
             }
             // 員工列表已變更，清快取讓下次 loadEmployeeList 重新拿
             cacheManager.invalidate('employeeList');
+            _adminSalaryFormBaseline = _adminSalaryFormSnapshot();   // B15：存好了，不算未存修改
             // 重 render KPI（會顯示新的估算月薪）
             renderEmployeeKpi(adminSelectedUserId, adminCurrentDate).catch(console.error);
         } else {
@@ -2748,7 +3010,7 @@ async function loadAdminDashboard() {
     const isAdmin = await verifyAdminPermission();
     if (!isAdmin) {
         console.error("非管理員用戶嘗試訪問管理員儀表板");
-        showNotification(t("ERR_NO_PERMISSION") || "您沒有管理員權限", "error");
+        if (typeof notifyAdminDenied === 'function') notifyAdminDenied(); else showNotification(t('ERR_NO_PERMISSION'), 'error');
         // 隱藏管理員 Tab
         const tabAdminBtn = document.getElementById('tab-admin-btn');
         if (tabAdminBtn) tabAdminBtn.style.display = 'none';
@@ -2768,33 +3030,6 @@ async function loadAdminDashboard() {
     await fetchAndRenderReviewRequests();
 }
 // #endregion
-
-// ===================================
-// #region 4. API 測試（通用但為開發目的，可放在 core.js 或 app.js/bindEvents）
-// 這裡暫時保留在 admin.js，但建議移動到 app.js/bindEvents
-// ===================================
-
-const _testApiBtn = document.getElementById('test-api-btn');
-// F-L13：開發用的 API 測試鈕已從正式 UI 移除。加上 null 檢查後，index.html
-// 不必再為了避免 admin.js 載入期 TypeError 而保留一個隱藏節點。
-if (_testApiBtn) _testApiBtn.addEventListener('click', async () => {
-    const testAction = "testEndpoint";
-    try {
-        const res = await callApifetch({ action: testAction });
-        if (res && res.ok) {
-            // 完整回應留在 console，畫面只給一句話（原本把整包 JSON 塞進 toast）
-            debugLog('testEndpoint 回應：', res);
-            showNotification(t("MSG_API_TEST_SUCCESS", { response: '' }), "success");
-        } else {
-            showNotification(_errText(res, 'MSG_API_TEST_FAILED_GENERIC'), "error");
-        }
-    } catch (error) {
-        console.error("API 呼叫發生錯誤:", error);
-        showNotification(t("MSG_API_CALL_FAILED"), "error");
-    }
-});
-// #endregion
-// ===================================
 
 // ===================================
 // #region 4.5 打卡地點清單（修改 / 刪除）
@@ -2840,8 +3075,25 @@ function resetLocationForm() {
     const descEl = document.getElementById('location-form-desc');
     if (descEl) {
         descEl.setAttribute('data-i18n', 'ADD_LOCATION_DESCRIPTION');
-        descEl.textContent = _tt('ADD_LOCATION_DESCRIPTION', '輸入地點名稱，並使用您的當前位置作為經緯度。');
+        descEl.textContent = _tt('ADD_LOCATION_DESCRIPTION', '搜尋地標、在地圖上點選，或按「取得當前位置」設定座標，再輸入地點名稱。');
     }
+    // B26：搜尋框與搜尋結果清掉、半徑滑桿回到預設（編輯過大半徑地點時上限會被放寬）
+    const searchEl = document.getElementById('admin-map-search-input');
+    if (searchEl) searchEl.value = '';
+    const resultsEl = document.getElementById('admin-map-search-results');
+    if (resultsEl) { resultsEl.replaceChildren(); resultsEl.style.display = 'none'; }
+    const clearEl = document.getElementById('admin-map-search-clear');
+    if (clearEl) clearEl.style.display = 'none';
+    const slider = document.getElementById('location-radius-slider');
+    if (slider) {
+        slider.max = '500';
+        slider.value = '100';
+        // location.js 聽 input 事件更新顯示文字與地圖上的圓
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        const display = document.getElementById('location-radius-display');
+        if (display) display.textContent = '100 m';
+    }
+    if (typeof window.adminMapClearPoint === 'function') window.adminMapClearPoint();
     document.querySelectorAll('#location-list [data-loc-editing]').forEach((el) => el.removeAttribute('data-loc-editing'));
 }
 
@@ -2901,15 +3153,16 @@ function startEditLocation(loc) {
 
 /** 「刪除」：危險色確認框後呼叫 deleteLocation */
 async function deleteLocationById(loc) {
-    const isAdmin = await verifyAdminPermission();
-    if (!isAdmin) {
-        showNotification(t("ERR_NO_PERMISSION") || "您沒有管理員權限", "error");
-        return;
-    }
+    // B25：確認框先出來，權限驗證放在確認之後
     const ok = typeof showConfirmDialog === 'function'
         ? await showConfirmDialog(t('CONFIRM_DELETE_LOCATION', { name: loc.name || '' }), { variant: 'danger' })
         : true;
     if (!ok) return;
+    const isAdmin = await verifyAdminPermission();
+    if (!isAdmin) {
+        if (typeof notifyAdminDenied === 'function') notifyAdminDenied(); else showNotification(t('ERR_NO_PERMISSION'), 'error');
+        return;
+    }
     const res = await callApifetch({ action: 'deleteLocation', id: loc.id });
     if (res && res.ok) {
         showNotification(t('MSG_LOCATION_DELETED'), 'success');
@@ -2922,16 +3175,20 @@ async function deleteLocationById(loc) {
 
 /** 清單 + 員工端地圖（若已初始化）一起重畫 */
 function refreshLocationsEverywhere() {
-    loadLocationList().catch(console.error);
-    if (typeof fetchAndRenderLocationsOnMap === 'function' &&
-        typeof mapInstance !== 'undefined' && mapInstance) {
-        fetchAndRenderLocationsOnMap().catch(console.warn);
-    }
+    // B25：getLocations 只打一次，清單與員工端地圖共用同一份回應
+    loadLocationList().then((res) => {
+        if (res && res.ok && typeof fetchAndRenderLocationsOnMap === 'function' &&
+            typeof mapInstance !== 'undefined' && mapInstance) {
+            return fetchAndRenderLocationsOnMap(res);
+        }
+        return null;
+    }).catch(console.error);
 }
 
+/** @returns {Promise<object|undefined>} getLocations 的回應（給員工端地圖共用） */
 async function loadLocationList() {
     const listEl = document.getElementById('location-list');
-    if (!listEl) return;
+    if (!listEl) return undefined;
     let res;
     try {
         res = await callApifetch({ action: 'getLocations' });
@@ -2946,7 +3203,7 @@ async function loadLocationList() {
         p.className = 'text-center text-red-600 dark:text-red-300 py-4';
         p.textContent = _errText(res, 'ERROR_FETCH_LOCATIONS');
         listEl.appendChild(p);
-        return;
+        return res;
     }
     _locationListCache = res.locations
         .map((l) => ({
@@ -2959,6 +3216,7 @@ async function loadLocationList() {
         .filter((l) => l.id)
         .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
     renderLocationList(listEl, _locationListCache);
+    return res;
 }
 
 function renderLocationList(listEl, locations) {
@@ -2969,7 +3227,7 @@ function renderLocationList(listEl, locations) {
             <div data-loc-row="${escapeHtml(loc.id)}"${editing}
                  class="location-row flex flex-wrap items-center gap-2 p-3 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700">
                 <div class="flex-1 min-w-0">
-                    <p class="font-semibold text-gray-800 dark:text-gray-100 truncate">${escapeHtml(loc.name)}</p>
+                    <p class="font-semibold text-gray-800 dark:text-gray-100 break-words">${escapeHtml(loc.name)}</p>
                     <p class="text-xs text-gray-500 dark:text-gray-400">
                         ${escapeHtml(loc.lat.toFixed(6))}, ${escapeHtml(loc.lng.toFixed(6))}
                         · ${escapeHtml(t('LOCATION_RADIUS_SHORT', { radius: String(loc.radius) }))}
@@ -3030,12 +3288,10 @@ const switchAdminSubTab = (subTabId) => {
         }
     });
 
+    // B17 / B31：選中狀態只用 aria-selected 表示（樣式由 index.html 的 aria-selected: 變體決定）
     subBtns.forEach(id => {
         const btnElement = document.getElementById(id);
-        if (btnElement) {
-            btnElement.classList.replace('bg-indigo-600', 'bg-gray-200');
-            btnElement.classList.replace('text-white', 'text-gray-600');
-        }
+        if (btnElement) btnElement.setAttribute('aria-selected', 'false');
     });
 
     // 3. 顯示新頁籤並新增 active 類別
@@ -3048,10 +3304,7 @@ const switchAdminSubTab = (subTabId) => {
 
     // 4. 設定新頁籤按鈕的選中狀態
     const newBtnElement = document.getElementById(`tab-${subTabId.replace('-view', '-btn')}`);
-    if (newBtnElement) {
-        newBtnElement.classList.replace('bg-gray-200', 'bg-indigo-600');
-        newBtnElement.classList.replace('text-gray-600', 'text-white');
-    }
+    if (newBtnElement) newBtnElement.setAttribute('aria-selected', 'true');
 
     // 5. 員工選擇器只與「員工報表 / 員工設定」相關，其他 tab 隱藏
     const selectorCard = document.getElementById('admin-employee-selector-card');
@@ -3100,12 +3353,10 @@ function setupEmployeeSettingTabs() {
             // 切換 active 狀態
             tabs.forEach(t => {
                 t.classList.remove('active');
-                t.classList.replace('bg-indigo-600', 'bg-gray-200');
-                t.classList.replace('text-white', 'text-gray-600');
+                t.setAttribute('aria-selected', 'false');
             });
             tab.classList.add('active');
-            tab.classList.replace('bg-gray-200', 'bg-indigo-600');
-            tab.classList.replace('text-gray-600', 'text-white');
+            tab.setAttribute('aria-selected', 'true');
             // 切換 panel 顯示
             panels.forEach(p => {
                 if (p.dataset.panel === target) {
@@ -3135,10 +3386,49 @@ function ensureXLSX() {
         s.integrity = 'sha384-vtjasyidUo0kW94K5MXDXntzOJpQgBKXmE7e2Ga4LG0skTTLeBi97eFAXsqewJjw';
         s.crossOrigin = 'anonymous';
         s.onload = () => resolve();
-        s.onerror = () => { _xlsxLoading = null; reject(new Error('SheetJS 載入失敗')); };
+        s.onerror = () => {
+            _xlsxLoading = null;
+            s.remove();
+            const e = new Error('SheetJS 載入失敗');
+            e.isXlsxLoad = true;
+            reject(e);
+        };
         document.head.appendChild(s);
     });
     return _xlsxLoading;
+}
+
+/**
+ * 匯出失敗要直接說原因（B14）：手機看不到 console，「請看 console」等於沒說。
+ * @param {Error} err
+ * @returns {string}
+ */
+function _adminExportErrorText(err) {
+    if (err && err.isXlsxLoad) {
+        return _tt('ADMIN_EXPORT_XLSX_LOAD_FAILED', '無法載入 Excel 元件，請確認網路後再試一次。');
+    }
+    const reason = (err && err.message) ? err.message : String(err || '');
+    return t('ADMIN_EXPORT_FAILED_REASON', { reason });
+}
+
+/**
+ * 按鈕進入「處理中」：停用 + 換文字；回傳還原函式。
+ * 不用 generalButtonState：它用 textContent 存/還原，會把按鈕裡的圖示與內層 span 抹掉。
+ * @param {HTMLElement} btn
+ * @returns {Function} restore
+ */
+function _adminSetButtonBusy(btn) {
+    const nodes = Array.from(btn.childNodes);
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+    btn.classList.add('opacity-50', 'cursor-not-allowed');
+    btn.textContent = _tt('LOADING', '處理中...');
+    return () => {
+        btn.replaceChildren(...nodes);
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        btn.classList.remove('opacity-50', 'cursor-not-allowed');
+    };
 }
 
 function setupAdminExport() {
@@ -3167,6 +3457,8 @@ function setupAdminExport() {
 
         const monthParam = `${year}-${pad(month + 1)}`;
 
+        // B22：與薪資匯出一致 —— 按下去就換成「處理中」，成功給提示
+        const restoreBtn = _adminSetButtonBusy(btn);
         try {
             // 2026-04-27 合併：改走 getCalendarSummary（與 getAttendanceDetails 回傳相同 dailyStatus）
             const response = await callApifetch({
@@ -3236,13 +3528,16 @@ function setupAdminExport() {
                 a.click();
                 a.remove();
                 URL.revokeObjectURL(url);
+                showNotification(_tt('MSG_EXPORT_SUCCESS', '匯出成功'), 'success');
             } catch (err) {
                 console.error('Excel 匯出失敗', err);
-                showNotification(t('MSG_EXPORT_FAILED'), 'error');
+                showNotification(_adminExportErrorText(err), 'error');
             }
         } catch (err) {
             console.error('取得打卡記錄失敗', err);
             showNotification(t('MSG_FETCH_RECORDS_RETRY'), 'error');
+        } finally {
+            restoreBtn();
         }
     });
 }
@@ -3329,6 +3624,32 @@ function _overlapBreakMinutes(inTime, outTime, breakTimes) {
     return total;
 }
 
+/** Date → 'YYYY-MM-DD'（本地時區） */
+function _adminLocalDateKey(dt) {
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+/** 各種時間表示（Date / ISO 字串 / 毫秒 / Firestore Timestamp）→ Date；解析不了回 null */
+function _adminToDateSafe(v) {
+    if (!v) return null;
+    if (typeof v === 'object' && !(v instanceof Date)) {
+        const sec = v.seconds != null ? v.seconds : v._seconds;
+        if (sec != null) v = Number(sec) * 1000;
+    }
+    const d = (v instanceof Date) ? v : new Date(v);
+    return isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * 員工在職期間（薪資結算用）：到職日 = firstLoginTime；離職日 = 狀態為「已離職」時的 resignedAt。
+ * @returns {{joinKey:string, resignKey:string}} 'YYYY-MM-DD'；沒有資料回空字串（＝不設界線）
+ */
+function _adminEmploymentRangeKeys(employee) {
+    const join = _adminToDateSafe(employee && employee.firstLoginTime);
+    const resign = (employee && employee.status === '已離職') ? _adminToDateSafe(employee.resignedAt) : null;
+    return { joinKey: join ? _adminLocalDateKey(join) : '', resignKey: resign ? _adminLocalDateKey(resign) : '' };
+}
+
 /**
  * Phase M3：產生詳細薪資 Excel（3 sheet：摘要+結算 / 每日打卡 / 公司休息時段）
  *
@@ -3357,124 +3678,32 @@ async function handleDetailedPayrollExport(userId, year, month) {
         || {};
     const employeeName = employee.name || userId.slice(0, 8) || 'unknown';
 
-    // 薪資設定
-    const salaryType = employee.salaryType || 'monthly';
-    const monthlySalary = Number(employee.monthlySalary || 0);
-    const hourlyRate = salaryType === 'hourly'
-        ? Number(employee.hourlyRate || 0)
-        : (typeof window.monthlyToHourly === 'function'
-            ? window.monthlyToHourly(monthlySalary)
-            : Math.round(monthlySalary / LABOR.HOURLY_DIVISOR));
-
     // 月度合計
     const sum = (typeof window.aggregateMonthLaborStats === 'function')
         ? window.aggregateMonthLaborStats(dailyStatusRaw || [])
         : { equivalentHours: 0 };
 
-    // 加班時薪：倍率一律取自 labor-hours.js 的 LABOR_CONSTANTS.OT_RATE
-    // （勞動部試算範例的兩位小數；台灣業界薪資單慣例）
+    // dailyStatusRaw 只含有打卡的日子 → 補成整月（國定假日 / 例假日沒上班也要列出來）
+    const fullDays = window.fillMonthDays(dailyStatusRaw || [], year, month, breakTimes);
+
+    // 薪資結算：與管理員 KPI 的「估算薪資」共用 labor-hours.js calcMonthlyPayroll（B7），
+    // 兩邊數字才會一致。規則摘要：
+    //   - 加班費各段倍率取自 LABOR_CONSTANTS.OT_RATE；分級表與費率依「薪資所屬年度」
+    //   - 缺勤 / 請假倒扣僅月薪制（日薪 = 月薪 ÷ 30）：病假 0.5 日、事假 / 曠職 1 日、休假不扣
+    //   - 曠職只算「今天以前」且在職期間的平日（B8）：還沒到的日子、到職前、離職後都不扣
+    //   - 所得稅基數 = 應發總額 − 缺勤倒扣
     const R = LABOR.OT_RATE;
-    const otRates = {
-        plain1:    Math.round(hourlyRate * R.WORKDAY_1 * 100) / 100,   // 平日 ×1.34
-        plain2:    Math.round(hourlyRate * R.WORKDAY_2 * 100) / 100,   // 平日 ×1.67
-        rest1:     Math.round(hourlyRate * R.REST_1    * 100) / 100,   // 休息日 ×1.34
-        rest2:     Math.round(hourlyRate * R.REST_2    * 100) / 100,   // 休息日 ×1.67
-        rest3:     Math.round(hourlyRate * R.REST_3    * 100) / 100,   // 休息日 ×2.67
-        regular:   Math.round(hourlyRate * R.REGULAR   * 100) / 100,   // 例假日 ×2
-        public1:   Math.round(hourlyRate * R.PUBLIC_1  * 100) / 100,   // 國定 ×1.34
-        public2:   Math.round(hourlyRate * R.PUBLIC_2  * 100) / 100,   // 國定 ×1.67
-    };
-
-    // 工資計算（依各段倍率 × 時薪）
-    const r = (n) => Math.round(Number(n || 0) * 100) / 100;
-    const pay = {
-        ot1:           r(sum.ot1           * otRates.plain1),
-        ot2:           r(sum.ot2           * otRates.plain2),
-        rest_ot1:      r(sum.rest_ot1      * otRates.rest1),
-        rest_ot2:      r(sum.rest_ot2      * otRates.rest2),
-        rest_ot3:      r(sum.rest_ot3      * otRates.rest3),
-        regular_ot:    r(sum.regular_ot    * hourlyRate * R.REGULAR),  // 例假日逾 8h × 2 倍時薪
-        public_ot1:    r(sum.public_ot1    * otRates.public1),
-        public_ot2:    r(sum.public_ot2    * otRates.public2),
-    };
-    const otTotal = Object.values(pay).reduce((a, b) => a + b, 0);
-
-    // 例假日 / 國定假日 出勤天數（base + comp 折算）
-    const regularDays = Math.round((sum.regular_base || 0) / 8);
-    const publicDays = Math.round((sum.public_base || 0) / 8);
-    const regularBasePay = (sum.regular_base || 0) * hourlyRate;        // 例假日基本工資
-    const regularCompPay = (sum.regular_comp || 0) * hourlyRate;        // 補休折現
-    const publicBasePay = (sum.public_base || 0) * hourlyRate;          // 國定基本工資
-    // 應發本薪（月薪制：固定月薪；時薪制：normal 段 × 時薪）
-    const basePay = salaryType === 'monthly'
-        ? monthlySalary
-        : Math.round((sum.normal || 0) * hourlyRate);
-
-    const grossTotal = Math.round(basePay + regularBasePay + regularCompPay + publicBasePay + otTotal);
-
-    // 扣繳：customInsuredSalary > 0 時覆寫分級表，用於歷史級距如 29500
-    // 分級表與費率依「薪資所屬年度」選（一月匯出十二月薪資仍用去年的數字）
-    const customInsured = Number(employee.customInsuredSalary || 0);
-    const insuredSalary = customInsured > 0 ? customInsured : window.insuredSalaryForGrade(employee.laborInsuranceGrade, year);
-    const pensionRate = employee.hasLaborPension !== false ? Number(employee.laborPensionRate || 0) : 0;
-    // 國籍：外籍員工不適用就業保險，勞保自付率較低
+    const employment = _adminEmploymentRangeKeys(employee);
+    const payroll = window.calcMonthlyPayroll(employee, sum, fullDays, {
+        year, todayKey: _adminLocalDateKey(new Date()), joinKey: employment.joinKey, resignKey: employment.resignKey,
+    });
+    const {
+        salaryType, monthlySalary, otRates, pay, otTotal,
+        regularDays, publicDays, regularBasePay, regularCompPay, publicBasePay,
+        basePay, grossTotal, insuredSalary, pensionRate, ded, housingDed, incomeTaxRate,
+        absenceDeductDays, absenceDed, incomeTaxDed, totalDed, netPay,
+    } = payroll;
     const empNationality = employee.nationality === 'foreign' ? 'foreign' : 'taiwanese';
-    const ded = (insuredSalary > 0 && typeof window.calcEmployeeDeductions === 'function')
-        ? window.calcEmployeeDeductions(insuredSalary, pensionRate, { nationality: empNationality, year })
-        : { labor: 0, health: 0, pension: 0, total: 0 };
-
-    // 住宿費（每月固定扣款，外籍員工常用）
-    const housingDed = Math.max(0, Number(employee.housingExpense || 0));
-    // 薪資所得稅稅率；稅額本身要等缺勤扣薪算出來才能算（見下方 taxableIncome）
-    const incomeTaxRate = Math.max(0, Math.min(30, Number(employee.incomeTaxRate || 0)));
-
-    // 非缺勤扣款小計（不含所得稅）；缺勤/請假倒扣需待 fullDays 建立後才算，
-    // 所得稅又以「扣除缺勤後的金額」為基數，故所得稅 / totalDed / netPay 都延後。
-    const baseDed = ded.total + housingDed;
-
-    // 2026-04-27 補：dailyStatusRaw 只含有打卡的日子，國定假日 / 例假日員工
-    // 沒上班就會缺列。逐日掃整月補空 stub（laborStats 全 0，但 kind 標示
-    // 正確的日類型），讓 Excel 列出整月行事曆。
-    const byDate = new Map();
-    (dailyStatusRaw || []).forEach((d) => { if (d && d.date) byDate.set(d.date, d); });
-    const fullDays = [];
-    for (let d = new Date(year, month, 1); d.getMonth() === month; d.setDate(d.getDate() + 1)) {
-        const dateKey = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-        let day = byDate.get(dateKey);
-        if (!day) {
-            day = { date: dateKey, record: [] };
-            if (typeof window.enrichDayWithLaborStats === 'function') {
-                day = window.enrichDayWithLaborStats(day, breakTimes);
-            }
-        }
-        fullDays.push(day);
-    }
-
-    // ===== 缺勤 / 請假倒扣（僅月薪制）=====
-    // 規則（經確認）：日薪 = 月薪 ÷ 30。只針對「平日應上班日」倒扣：
-    //   - 已核准病假           → 扣 0.5 日（普通傷病假半薪）
-    //   - 已核准事假 / 其他請假 → 扣 1 日
-    //   - 無故缺勤（未出勤且無核准假）→ 扣 1 日（曠職）
-    //   - 已核准休假（年假/特休/補休）→ 不扣（全薪）
-    //   - 有實際出勤 → 不扣
-    // 假別存於請假記錄的 location 欄（submitLeave 以 locationName 存 reason）。
-    // 時薪制本就按實際工時給薪，不做倒扣。規則抽在 labor-hours.js leaveDeductionUnits（可測）。
-    const _leaveDeductUnits = (typeof window.leaveDeductionUnits === 'function')
-        ? window.leaveDeductionUnits
-        : () => 0;
-    const absenceDeductDays = (salaryType === 'monthly')
-        ? Math.round(fullDays.reduce((acc, day) => acc + _leaveDeductUnits(day), 0) * 100) / 100
-        : 0;
-    const absenceDed = Math.round(monthlySalary / LABOR.MONTHLY_DAYS * absenceDeductDays);
-
-    // 所得稅：基數為「本薪 + 加班費 − 請假/曠職扣薪」，即應發總額扣掉缺勤倒扣後
-    // 再乘扣繳率（勞健保與住宿費不從稅基扣除）。缺勤扣超過應發時夾在 0，
-    // 避免負數稅額變成倒貼給員工。
-    const taxableIncome = Math.max(0, grossTotal - absenceDed);
-    const incomeTaxDed = Math.round(taxableIncome * (incomeTaxRate / 100));
-
-    const totalDed = baseDed + incomeTaxDed + absenceDed;
-    const netPay = grossTotal - totalDed;
 
     // ===== Sheet 1: 個人薪資詳細（A~V 欄；H/I 為計薪推估時間）=====
     // 'HH:MM' → Excel 時間值 (一日 = 1)
@@ -3750,6 +3979,14 @@ async function handleDetailedPayrollExport(userId, year, month) {
     personalRows.push([]);
     personalRows.push(['', '小計', '', netPay]);
     personalRows.push(['', '實支額', '', netPay]);
+    // B8：到職前 / 離職後的平日不再當曠職扣薪；但本薪也沒有按比例折算，提醒管理員自行調整。
+    // 放在最後面：上方各列的公式位置是由上往下算的，加在尾端不會位移。
+    if (salaryType === 'monthly' && payroll.notEmployedWorkdays > 0) {
+        personalRows.push([]);
+        personalRows.push(['⚠️ 提醒',
+            `本月有 ${payroll.notEmployedWorkdays} 個平日不在職（到職前或離職後），未列入曠職扣薪`,
+            '', '本薪仍為整月月薪，如需按在職天數折算請自行調整']);
+    }
 
     // ===== Sheet 2: 規則說明 =====
     // 倍率/費率一律由 LABOR_CONSTANTS 代入，避免說明文字與實際計算漂移
@@ -4058,21 +4295,18 @@ function setupDetailedPayrollExport() {
         const year = exportDate.getFullYear();
         const month = exportDate.getMonth();
 
-        if (typeof XLSX === 'undefined') {
-            showNotification(t('MSG_EXPORT_FAILED') || '匯出失敗：XLSX 未載入', 'error');
-            return;
-        }
-
-        const loadingText = t('LOADING') || '處理中...';
-        generalButtonState(btn, 'processing', loadingText);
+        const restoreBtn = _adminSetButtonBusy(btn);
         try {
+            // B2：SheetJS 是按需載入的，要先等它載完才能檢查 / 使用
+            // （原本先檢查 typeof XLSX，第一次按一定失敗）
+            await ensureXLSX();
             await handleDetailedPayrollExport(userId, year, month);
-            showNotification(t('MSG_EXPORT_SUCCESS') || '匯出成功', 'success');
+            showNotification(_tt('MSG_EXPORT_SUCCESS', '匯出成功'), 'success');
         } catch (err) {
             console.error('詳細薪資 Excel 匯出失敗', err);
-            showNotification(t('MSG_EXPORT_FAILED') || '匯出失敗', 'error');
+            showNotification(_adminExportErrorText(err), 'error');
         } finally {
-            generalButtonState(btn, 'idle');
+            restoreBtn();
         }
     });
 }
@@ -4115,6 +4349,14 @@ function setupTestNotificationButton() {
 
 // 休息時間設定編輯器
 /**
+ * 等資料的期間管理員已經換了員工或月份 → 這次結果過期，不要畫上去
+ * （否則慢的那次回來會把畫面蓋回上一位員工 / 上個月，B4）。
+ */
+function _isStaleAdminRender(userId, monthKey) {
+    return userId !== adminSelectedUserId || monthKey !== formatAdminMonthKey(adminCurrentDate);
+}
+
+/**
  * Phase 6：本月打卡紀錄表格（含篩選與排序）
  *
  * 桌機：HTML table（日期 / 上班 / 下班 / 工時 / 地點 / 狀態），點表頭可切換排序
@@ -4151,6 +4393,7 @@ async function renderEmployeePunchTable(userId, date) {
     } catch (err) {
         console.error('renderEmployeePunchTable fetch 失敗：', err);
     }
+    if (_isStaleAdminRender(userId, month)) return;
 
     if (!dailyStatus || dailyStatus.length === 0) {
         card.innerHTML = titleHtml +
@@ -4248,10 +4491,13 @@ async function renderEmployeePunchTable(userId, date) {
     };
 
     // 每筆萃取地點：去重 record.location，取非空
+    // B10：「系統虛擬卡」與請假紀錄的假別（存在 location 欄）要翻成目前語言
     const locationOf = (day) => {
         const set = new Set();
         (day.record || []).forEach((r) => {
-            const loc = (r.location || '').trim();
+            let loc = (r.location || '').trim();
+            if (loc === '系統虛擬卡') loc = _tt('LOCATION_VIRTUAL_PUNCH', loc);
+            else if (loc && r.adjustmentType === '系統請假記錄') loc = leaveKindLabel(loc);
             if (loc) set.add(loc);
         });
         const arr = [...set];
@@ -4306,18 +4552,18 @@ async function renderEmployeePunchTable(userId, date) {
     const toolbarHtml = `
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-bottom:0.75rem;">
             <div style="flex:1 1 160px;min-width:140px;">
-                <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1" data-i18n="TABLE_FILTER_LABEL">${t('TABLE_FILTER_LABEL')}</label>
+                <label for="emp-punch-filter" class="block text-xs text-gray-500 dark:text-gray-400 mb-1" data-i18n="TABLE_FILTER_LABEL">${t('TABLE_FILTER_LABEL')}</label>
                 <select id="emp-punch-filter" class="${inputCls}" style="width:100%;">${filterOptions}</select>
             </div>
             <div style="flex:1 1 140px;min-width:120px;">
-                <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1" data-i18n="TABLE_SORT_LABEL">${t('TABLE_SORT_LABEL')}</label>
+                <label for="emp-punch-sort-by" class="block text-xs text-gray-500 dark:text-gray-400 mb-1" data-i18n="TABLE_SORT_LABEL">${t('TABLE_SORT_LABEL')}</label>
                 <select id="emp-punch-sort-by" class="${inputCls}" style="width:100%;">${sortFieldOptions}</select>
             </div>
             <div style="flex:0 0 auto;">
                 <button id="emp-punch-sort-dir" type="button"
                     class="${inputCls}"
                     style="cursor:pointer;font-weight:600;min-width:60px;"
-                    title="${t('TABLE_SORT_DESC')}">↓</button>
+                    title="${t('TABLE_SORT_DESC')}" aria-label="${t('TABLE_SORT_DESC')}">↓</button>
             </div>
         </div>`;
 
@@ -4335,13 +4581,13 @@ async function renderEmployeePunchTable(userId, date) {
         const tableRowsHtml = rows.map((day) => {
             const breakdown = laborBreakdownText(day);
             const breakdownHtml = breakdown
-                ? `<div style="font-size:0.7rem;margin-top:2px;color:#6b7280;">${breakdown}</div>`
+                ? `<div class="text-gray-500 dark:text-gray-400" style="font-size:0.7rem;margin-top:2px;">${escapeHtml(breakdown)}</div>`
                 : '';
             return `
             <tr class="border-b border-gray-200 dark:border-gray-700">
-                <td class="py-2 px-3 text-sm font-medium text-gray-700 dark:text-gray-200">${day.date || ''}</td>
-                <td class="py-2 px-3 text-sm text-gray-600 dark:text-gray-300">${day.punchInTime || '–'}</td>
-                <td class="py-2 px-3 text-sm text-gray-600 dark:text-gray-300">${day.punchOutTime || '–'}</td>
+                <td class="py-2 px-3 text-sm font-medium text-gray-700 dark:text-gray-200">${escapeHtml(day.date || '')}</td>
+                <td class="py-2 px-3 text-sm text-gray-600 dark:text-gray-300">${escapeHtml(day.punchInTime || '–')}</td>
+                <td class="py-2 px-3 text-sm text-gray-600 dark:text-gray-300">${escapeHtml(day.punchOutTime || '–')}</td>
                 <td class="py-2 px-3 text-sm text-gray-600 dark:text-gray-300">
                     <div>${netOf(day).toFixed(1)}</div>
                     ${breakdownHtml}
@@ -4353,8 +4599,8 @@ async function renderEmployeePunchTable(userId, date) {
         const cardRowsHtml = rows.map((day) => {
             const breakdown = laborBreakdownText(day);
             const breakdownLine = breakdown
-                ? `<div style="font-size:0.7rem;margin-top:6px;color:#6b7280;">
-                    <i class="fas fa-balance-scale mr-1"></i>${breakdown}
+                ? `<div class="text-gray-500 dark:text-gray-400" style="font-size:0.7rem;margin-top:6px;">
+                    <i class="fas fa-balance-scale mr-1"></i>${escapeHtml(breakdown)}
                    </div>`
                 : '';
             return `
@@ -4377,7 +4623,13 @@ async function renderEmployeePunchTable(userId, date) {
         const tbody = card.querySelector('table tbody');
         const cardList = card.querySelector('.emp-punch-card-list');
         // ✅ XSS 防護：locationOf(day) 內容源自 attendance.locationName（admin 可任填），需淨化
-        if (tbody) tbody.innerHTML = DOMPurify.sanitize(tableRowsHtml);
+        // B1：DOMPurify 淨化「單獨的 <tr> 片段」時，解析器會把 <tr>/<td> 當成不合法的位置而剝掉，
+        // 表格只剩一坨文字。所以連同 <table><tbody> 一起淨化，再把淨化後的列搬進真正的 tbody。
+        if (tbody) {
+            const holder = document.createElement('template');
+            holder.innerHTML = DOMPurify.sanitize(`<table><tbody>${tableRowsHtml}</tbody></table>`);
+            tbody.replaceChildren(...holder.content.querySelectorAll('tbody > tr'));
+        }
         if (cardList) cardList.innerHTML = DOMPurify.sanitize(cardRowsHtml);
         // table 內的 badge 仍含 data-i18n，確保切語言時有效
         renderTranslations(tbody);
@@ -4415,6 +4667,7 @@ async function renderEmployeePunchTable(userId, date) {
         if (sortDirBtn) {
             sortDirBtn.textContent = sortDir === 'asc' ? '↑' : '↓';
             sortDirBtn.title = sortDir === 'asc' ? (t('TABLE_SORT_ASC') || 'Asc') : (t('TABLE_SORT_DESC') || 'Desc');
+            sortDirBtn.setAttribute('aria-label', sortDirBtn.title);
         }
     }
 
@@ -4513,6 +4766,7 @@ async function renderEmployeeStreakAndLeaveStats(userId, date) {
     } catch (err) {
         console.error('renderEmployeeStreakAndLeaveStats fetch 失敗：', err);
     }
+    if (_isStaleAdminRender(userId, month)) return;
 
     // ===== 連續上工：從「昨天」往前掃 =====
     // 規則：當天有「上班」或「下班」其一打卡即算 +1；
@@ -4539,7 +4793,7 @@ async function renderEmployeeStreakAndLeaveStats(userId, date) {
     streakCard.innerHTML = titleStreak + `
         <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;padding:1rem 0;">
             <div style="font-size:4rem;font-weight:800;line-height:1;color:#ea580c;">${streak}</div>
-            <div data-i18n="CONSECUTIVE_DAYS_UNIT" style="font-size:0.95rem;color:#6b7280;margin-top:0.5rem;">${t('CONSECUTIVE_DAYS_UNIT') || '天'}</div>
+            <div data-i18n="CONSECUTIVE_DAYS_UNIT" class="text-gray-500 dark:text-gray-400" style="font-size:0.95rem;margin-top:0.5rem;">${t('CONSECUTIVE_DAYS_UNIT') || '天'}</div>
         </div>`;
     renderTranslations(streakCard);
 
@@ -4578,11 +4832,23 @@ async function renderEmployeeStreakAndLeaveStats(userId, date) {
     // 只 scan 該月內 + 不超過昨天的日子
     const monthEndExclusive = new Date(d.getFullYear(), d.getMonth() + 1, 1);
     const scanEnd = yesterday < monthEndExclusive ? yesterday : new Date(monthEndExclusive.getTime() - 86400000);
+    // B9：完全沒紀錄的日子，只有「應上班的平日」才算未打卡。
+    // 週末、國定假日（getDayKind 不是 workday）不算；補班日 getDayKind 會回 workday，照算。
+    // 到職前 / 離職後也不算。未來日本來就不在掃描範圍（只掃到昨天）。
+    const employment = _adminEmploymentRangeKeys((allEmployeeList || []).find((e) => e && e.userId === userId));
+    const isExpectedWorkday = (key) => {
+        if (employment.joinKey && key < employment.joinKey) return false;
+        if (employment.resignKey && key > employment.resignKey) return false;
+        if (typeof window.getDayKind === 'function') return window.getDayKind(key).kind === 'workday';
+        const [yy, mm, dd] = key.split('-').map(Number);
+        const dow = new Date(yy, mm - 1, dd).getDay();
+        return dow !== 0 && dow !== 6;
+    };
     for (let scan = new Date(monthFirst); scan <= scanEnd; scan.setDate(scan.getDate() + 1)) {
         const key = fmtKey(scan);
         const day = byDate[key];
         if (!day) {
-            abnormalStats.both += 1;
+            if (isExpectedWorkday(key)) abnormalStats.both += 1;
         } else if (day.reason === 'STATUS_BOTH_MISSING') {
             abnormalStats.both += 1;
         } else if (day.reason === 'STATUS_PUNCH_IN_MISSING') {
@@ -4607,7 +4873,10 @@ async function renderEmployeeStreakAndLeaveStats(userId, date) {
     }
 
     const unit = t('CONSECUTIVE_DAYS_UNIT') || '天';
-    const sectionHtml = (groupKey, color, entries, useI18nKeyAsLabel = false) => {
+    // B18：顏色改用有深色版本的 class（原本寫死的 #4b5563 在深色卡片上對比只有 1.94）
+    const LABEL_CLS = 'text-gray-700 dark:text-gray-200';
+    const TOTAL_CLS = 'text-gray-500 dark:text-gray-400';
+    const sectionHtml = (groupKey, colorCls, entries, useI18nKeyAsLabel = false) => {
         if (entries.length === 0) return '';
         const total = entries.reduce((s, [, n]) => s + n, 0);
         const itemsHtml = entries.map(([cat, days]) => {
@@ -4615,21 +4884,21 @@ async function renderEmployeeStreakAndLeaveStats(userId, date) {
             // 認不出的舊自由文字則原樣顯示（不硬翻）。
             const kindI18nKey = LEAVE_KIND_I18N[cat] || null;
             const label = useI18nKeyAsLabel
-                ? `<span data-i18n="${escapeHtml(cat)}" style="color:#4b5563;">${escapeHtml(t(cat))}</span>`
+                ? `<span data-i18n="${escapeHtml(cat)}" class="${LABEL_CLS}">${escapeHtml(t(cat))}</span>`
                 : (kindI18nKey
-                    ? `<span data-i18n="${escapeHtml(kindI18nKey)}" style="color:#4b5563;">${escapeHtml(_tt(kindI18nKey, cat))}</span>`
-                    : `<span style="color:#4b5563;">${escapeHtml(cat)}</span>`);
+                    ? `<span data-i18n="${escapeHtml(kindI18nKey)}" class="${LABEL_CLS}">${escapeHtml(_tt(kindI18nKey, cat))}</span>`
+                    : `<span class="${LABEL_CLS}">${escapeHtml(cat)}</span>`);
             return `
-            <li style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid rgba(156,163,175,0.18);font-size:0.875rem;">
+            <li style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid rgba(156,163,175,0.18);font-size:0.875rem;">
                 ${label}
-                <span style="font-weight:700;color:${color};">${days} ${unit}</span>
+                <span class="${colorCls} whitespace-nowrap" style="font-weight:700;">${days} ${unit}</span>
             </li>`;
         }).join('');
         return `
             <div style="margin-top:0.75rem;">
                 <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:4px;">
-                    <span data-i18n="${groupKey}" style="font-size:0.8rem;font-weight:600;color:${color};text-transform:uppercase;letter-spacing:0.05em;">${t(groupKey)}</span>
-                    <span style="font-size:0.75rem;color:#9ca3af;">${total} ${unit}</span>
+                    <span data-i18n="${groupKey}" class="${colorCls}" style="font-size:0.8rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">${t(groupKey)}</span>
+                    <span class="${TOTAL_CLS}" style="font-size:0.75rem;">${total} ${unit}</span>
                 </div>
                 <ul style="margin:0;padding:0;list-style:none;">${itemsHtml}</ul>
             </div>`;
@@ -4637,23 +4906,23 @@ async function renderEmployeeStreakAndLeaveStats(userId, date) {
 
     // 異常組永遠顯示：即使 0 天也讓管理員看到本月「無異常」
     const abnormalSectionHtml = (() => {
-        const color = '#a855f7';
+        const colorCls = 'text-purple-700 dark:text-purple-300';
         if (abnormalEntries.length === 0) {
             const unitTxt = t('CONSECUTIVE_DAYS_UNIT') || '天';
             return `
             <div style="margin-top:0.75rem;">
                 <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:4px;">
-                    <span data-i18n="ABNORMAL_GROUP" style="font-size:0.8rem;font-weight:600;color:${color};text-transform:uppercase;letter-spacing:0.05em;">${t('ABNORMAL_GROUP')}</span>
-                    <span style="font-size:0.75rem;color:#9ca3af;">0 ${unitTxt}</span>
+                    <span data-i18n="ABNORMAL_GROUP" class="${colorCls}" style="font-size:0.8rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;">${t('ABNORMAL_GROUP')}</span>
+                    <span class="${TOTAL_CLS}" style="font-size:0.75rem;">0 ${unitTxt}</span>
                 </div>
             </div>`;
         }
-        return sectionHtml('ABNORMAL_GROUP', color, abnormalEntries, true);
+        return sectionHtml('ABNORMAL_GROUP', colorCls, abnormalEntries, true);
     })();
 
     leaveCard.innerHTML = DOMPurify.sanitize(titleLeave +
-        sectionHtml('LEAVE_GROUP_LEAVE', '#dc2626', leaveEntries) +
-        sectionHtml('LEAVE_GROUP_VACATION', '#0891b2', vacationEntries) +
+        sectionHtml('LEAVE_GROUP_LEAVE', 'text-red-700 dark:text-red-300', leaveEntries) +
+        sectionHtml('LEAVE_GROUP_VACATION', 'text-cyan-700 dark:text-cyan-300', vacationEntries) +
         abnormalSectionHtml);
     renderTranslations(leaveCard);
 }
@@ -4691,14 +4960,14 @@ async function renderEmployeeRequestHistory(userId, audit = '?') {
     ];
     const tabsHtml = tabs.map((tabItem) => {
         const active = tabItem.audit === audit;
-        return `<button type="button" data-audit="${tabItem.audit}"
+        return `<button type="button" role="tab" aria-selected="${active ? 'true' : 'false'}" data-audit="${tabItem.audit}"
             class="emp-req-tab${active ? ' active' : ''}">
             <span data-i18n="${tabItem.i18n}">${t(tabItem.i18n)}</span>
         </button>`;
     }).join('');
 
     card.innerHTML = titleHtml +
-        `<div class="flex flex-wrap gap-2 mb-3">${tabsHtml}</div>` +
+        `<div class="flex flex-wrap gap-2 mb-3" role="tablist">${tabsHtml}</div>` +
         `<div id="employee-request-body" class="dashboard-placeholder">…</div>`;
 
     // tab 切換
@@ -4773,7 +5042,7 @@ async function renderEmployeeRequestHistory(userId, audit = '?') {
             <div class="flex-grow min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
                     <span data-i18n="${typeBadgeKey}" class="text-xs font-semibold px-2 py-0.5 rounded ${typeBadgeCls}">${t(typeBadgeKey)}</span>
-                    <span class="text-xs font-medium text-gray-600 dark:text-gray-300">${escapeHtml(req.type || '')}</span>
+                    <span class="text-xs font-medium text-gray-600 dark:text-gray-300">${escapeHtml(_adminRecordTypeLabel(req.type))}</span>
                     <span data-i18n="${statusBadge.i18n}" class="text-xs font-semibold px-2 py-0.5 rounded ${statusBadge.cls}">${t(statusBadge.i18n)}</span>
                 </div>
                 <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
@@ -4782,6 +5051,7 @@ async function renderEmployeeRequestHistory(userId, audit = '?') {
                     <span data-i18n="LABEL_APPLICATION_TIME">${t('LABEL_APPLICATION_TIME')}</span>：${escapeHtml(req.applicationTime || '')}
                 </p>
                 ${remarkLine}
+                ${req.note ? `<p class="text-xs text-gray-600 dark:text-gray-300 mt-1 break-words"><span data-i18n="ADMIN_REQ_NOTE_PREFIX">${escapeHtml(_tt('ADMIN_REQ_NOTE_PREFIX', '原因／備註：'))}</span>${escapeHtml(req.note)}</p>` : ''}
             </div>
             ${showActions ? `
             <div class="flex gap-2 shrink-0">
@@ -4789,7 +5059,7 @@ async function renderEmployeeRequestHistory(userId, audit = '?') {
                     class="emp-req-act px-3 py-1 rounded text-xs font-bold btn-primary"
                     data-i18n="ADMIN_APPROVE_BUTTON">${t('ADMIN_APPROVE_BUTTON') || '核准'}</button>
                 <button type="button" data-action="reject" data-id="${req.id}"
-                    class="emp-req-act px-3 py-1 rounded text-xs font-bold btn-warning"
+                    class="emp-req-act px-3 py-1 rounded text-xs font-bold text-white bg-orange-700 hover:bg-orange-800"
                     data-i18n="ADMIN_REJECT_BUTTON">${t('ADMIN_REJECT_BUTTON') || '拒絕'}</button>
             </div>` : ''}
         </li>`;
@@ -4815,7 +5085,7 @@ async function handleEmployeeRequestAction(button, userId, currentAudit) {
 
     const isAdmin = await verifyAdminPermission();
     if (!isAdmin) {
-        showNotification(t('ERR_NO_PERMISSION') || '您沒有管理員權限', 'error');
+        if (typeof notifyAdminDenied === 'function') notifyAdminDenied(); else showNotification(t('ERR_NO_PERMISSION'), 'error');
         return;
     }
 
@@ -4910,6 +5180,7 @@ async function renderEmployeeKpi(userId, date) {
     } catch (err) {
         console.error('renderEmployeeKpi loadEnrichedMonthData 失敗：', err);
     }
+    if (_isStaleAdminRender(userId, month)) return;
 
     // 上層 4 格 KPI：用 enriched 後的 laborStats 才會扣休息時段
     // 後端 day.hours 是上下班時差（不扣休息）；laborStats.net 才是淨工時
@@ -4997,37 +5268,33 @@ async function renderEmployeeKpi(userId, date) {
     }
 
     // Phase L7：薪資估算（員工有薪資設定才顯示）
+    // B7：與詳細薪資 Excel 共用 calcMonthlyPayroll —— 月薪制本薪是固定月薪（不是等價時數 × 時薪），
+    // 住宿費、所得稅、缺勤倒扣都算進去，畫面與 Excel 的應發 / 應扣 / 實領才會一致。
     const estimationEl = document.getElementById('kpi-salary-estimation');
     if (!estimationEl) return;
-    const emp = currentManagingEmployee;
-    const hourly = emp?.salaryType === 'hourly'
-        ? Number(emp.hourlyRate || 0)
-        : (emp?.monthlySalary
-            ? (typeof window.monthlyToHourly === 'function'
-                ? window.monthlyToHourly(emp.monthlySalary)
-                : Math.round(emp.monthlySalary / LABOR.HOURLY_DIVISOR))
-            : 0);
-    if (!emp || hourly <= 0 || !sum) {
+    const emp = (allEmployeeList || []).find((e) => e && e.userId === userId) || currentManagingEmployee;
+    const hasPay = emp && (emp.salaryType === 'hourly' ? Number(emp.hourlyRate || 0) > 0 : Number(emp.monthlySalary || 0) > 0);
+    // 未來月份不估算：還沒發生的月份只會算出「整月扣繳、零出勤」的負數實領
+    const now = new Date();
+    const isFutureMonth = d.getFullYear() > now.getFullYear()
+        || (d.getFullYear() === now.getFullYear() && d.getMonth() > now.getMonth());
+    if (!hasPay || !sum || isFutureMonth || typeof window.calcMonthlyPayroll !== 'function') {
         estimationEl.style.display = 'none';
         return;
     }
+    const breakTimes = await loadBreakTimes();
+    if (userId !== adminSelectedUserId) return;   // 等待期間換了員工：不要把舊員工的數字畫上去
+    const fullDays = window.fillMonthDays(dailyStatus || [], d.getFullYear(), d.getMonth(), breakTimes);
+    const employment = _adminEmploymentRangeKeys(emp);
+    const payroll = window.calcMonthlyPayroll(emp, sum, fullDays, {
+        year: d.getFullYear(), todayKey: _adminLocalDateKey(now),
+        joinKey: employment.joinKey, resignKey: employment.resignKey,
+    });
     estimationEl.style.display = 'grid';
-
-    // 應發 = 等價時數 × 時薪
-    const gross = Math.round(Number(sum.equivalentHours || 0) * hourly);
-    // 自付扣繳：依勞保等級
-    const kpiYear = date.getFullYear();
-    const insuredSalary = window.insuredSalaryForGrade(emp.laborInsuranceGrade, kpiYear);
-    const pensionRate = emp.hasLaborPension ? Number(emp.laborPensionRate || 0) : 0;
-    const empNationality2 = emp.nationality === 'foreign' ? 'foreign' : 'taiwanese';
-    const ded = (insuredSalary > 0 && typeof window.calcEmployeeDeductions === 'function')
-        ? window.calcEmployeeDeductions(insuredSalary, pensionRate, { nationality: empNationality2, year: kpiYear })
-        : { labor: 0, health: 0, pension: 0, total: 0 };
-    const net = gross - ded.total;
-
-    setVal('kpi-salary-gross', `NT$ ${gross.toLocaleString()}`);
-    setVal('kpi-salary-deduct', `-${ded.total.toLocaleString()}`);
-    setVal('kpi-salary-net', `NT$ ${net.toLocaleString()}`);
+    setVal('kpi-salary-gross', `NT$ ${payroll.grossTotal.toLocaleString()}`);
+    // B29：0 不加負號（時薪制沒設投保等級時原本顯示「-0」）
+    setVal('kpi-salary-deduct', payroll.totalDed > 0 ? `-${payroll.totalDed.toLocaleString()}` : '0');
+    setVal('kpi-salary-net', `NT$ ${payroll.netPay.toLocaleString()}`);
 }
 
 // ===================================
@@ -5194,22 +5461,22 @@ function setupBreakTimesEditor() {
                  style="display:flex;flex-direction:column;gap:8px;">
                 <div style="display:flex;gap:8px;align-items:flex-end;">
                     <div style="flex:1 1 auto;min-width:0;">
-                        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">${nameLabel}</label>
-                        <input type="text" class="break-name ${inputCls}" style="width:100%;box-sizing:border-box;" value="${escapeHtml(name)}" />
+                        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">${escapeHtml(nameLabel)}
+                        <input type="text" class="break-name ${inputCls}" style="width:100%;box-sizing:border-box;margin-top:4px;" value="${escapeHtml(name)}" /></label>
                     </div>
                     <div style="flex:0 0 auto;">
-                        <button type="button" class="break-remove-btn text-sm font-semibold rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-900"
-                                style="padding:8px 10px;" title="${removeLabel}">✕</button>
+                        <button type="button" class="break-remove-btn text-sm font-semibold rounded text-red-600 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-900"
+                                style="padding:8px 10px;" title="${escapeHtml(removeLabel)}" aria-label="${escapeHtml(removeLabel)}">✕</button>
                     </div>
                 </div>
                 <div style="display:flex;gap:8px;">
                     <div style="flex:1 1 0;min-width:0;">
-                        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">${startLabel}</label>
-                        <input type="time" class="break-start ${inputCls}" style="width:100%;box-sizing:border-box;" value="${start}" />
+                        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">${escapeHtml(startLabel)}
+                        <input type="time" class="break-start ${inputCls}" style="width:100%;box-sizing:border-box;margin-top:4px;" value="${escapeHtml(start)}" /></label>
                     </div>
                     <div style="flex:1 1 0;min-width:0;">
-                        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">${endLabel}</label>
-                        <input type="time" class="break-end ${inputCls}" style="width:100%;box-sizing:border-box;" value="${end}" />
+                        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">${escapeHtml(endLabel)}
+                        <input type="time" class="break-end ${inputCls}" style="width:100%;box-sizing:border-box;margin-top:4px;" value="${escapeHtml(end)}" /></label>
                     </div>
                 </div>
             </div>`;
@@ -5240,12 +5507,53 @@ function setupBreakTimesEditor() {
 
     addBtn.addEventListener('click', () => {
         const current = collect();
-        current.push({ name: '', start: '12:00', end: '13:00' });
+        // B11：新的一列接在「最晚結束的那一段」之後 30 分鐘，
+        // 不再固定 12:00–13:00（那會跟既有的午休重疊）。完全沒有時段才用 12:00–13:00。
+        const toMin = (s) => { const m = String(s || '').match(/^(\d{1,2}):(\d{2})/); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+        const toHHMM = (n) => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
+        const ends = current.map((b) => toMin(b.end)).filter((n) => n != null);
+        let next = { name: '', start: '12:00', end: '13:00' };
+        if (ends.length) {
+            const startMin = Math.min(Math.max(...ends), 23 * 60 + 29);
+            next = { name: '', start: toHHMM(startMin), end: toHHMM(Math.min(startMin + 30, 23 * 60 + 59)) };
+        }
+        current.push(next);
         render(current);
+        const rows = listEl.querySelectorAll('.break-row');
+        const last = rows[rows.length - 1];
+        if (last) last.querySelector('.break-name')?.focus();
     });
+
+    // B11：儲存前先檢查「結束早於開始」與「互相重疊」，並指出是哪一列
+    // （規則與後端 setBreakTimes 相同：頭尾相接不算重疊）
+    function showProblem(breaks, problem) {
+        const rowName = (i) => (breaks[i] && breaks[i].name) || t('ADMIN_BREAK_ROW_N', { n: i + 1 });
+        let msg;
+        if (problem.code === 'OVERLAP') {
+            msg = t('ERR_BREAK_OVERLAP', { a: rowName(problem.other), b: rowName(problem.index) });
+        } else if (problem.code === 'END_BEFORE_START') {
+            msg = t('ADMIN_BREAK_ERR_END_BEFORE_START', { row: rowName(problem.index) });
+        } else {
+            msg = t('ADMIN_BREAK_ERR_MISSING', { row: rowName(problem.index) });
+        }
+        showNotification(msg, 'error');
+        const rows = listEl.querySelectorAll('.break-row');
+        rows.forEach((r) => { r.style.outline = ''; });
+        [problem.index, problem.other].forEach((i) => {
+            if (i != null && rows[i]) rows[i].style.outline = '2px solid #dc2626';
+        });
+        const bad = rows[problem.index];
+        if (bad) {
+            bad.scrollIntoView({ block: 'nearest' });
+            bad.querySelector(problem.code === 'MISSING' ? '.break-start' : '.break-end')?.focus();
+        }
+    }
 
     saveBtn.addEventListener('click', async () => {
         const breaks = collect();
+        listEl.querySelectorAll('.break-row').forEach((r) => { r.style.outline = ''; });
+        const problem = (typeof window.findBreakTimeProblem === 'function') ? window.findBreakTimeProblem(breaks) : null;
+        if (problem) { showProblem(breaks, problem); return; }
         const loadingText = t('LOADING') || '處理中...';
         generalButtonState(saveBtn, 'processing', loadingText);
         try {

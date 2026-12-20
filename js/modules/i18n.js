@@ -277,6 +277,10 @@ function renderTranslations(container = document) {
       // 只有當翻譯結果不是原始鍵值時才進行更新
       if (translatedText !== key) {
         setTranslatedText(element, translatedText);
+      } else if (!element.textContent.trim()) {
+        // A13：翻譯等於 key 本身（繁中的「上班」「下班」「請假」就是如此）時，
+        // 元素若還是空的就填 key，否則繁中使用者會看到一片空白
+        element.textContent = key;
       }
     }
   });

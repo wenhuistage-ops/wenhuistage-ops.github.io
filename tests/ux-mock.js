@@ -145,6 +145,49 @@
     return t >= Date.UTC(2020, 0, 1) && t <= Date.now() + 400 * DAY;
   }
   function clampText(v) { return String(v || '').slice(0, 500); }
+  // C2：補卡時間（不可晚於現在 +5 分鐘；員工不可早於台北今天 00:00 往前 45 天；管理員不限下限）
+  var MAKEUP_MAX_BACKDAYS = 45;
+  function checkMakeupTime(d, opts) {
+    opts = opts || {};
+    var now = opts.now == null ? Date.now() : opts.now;
+    var t = d instanceof Date ? d.getTime() : NaN;
+    if (isNaN(t)) return { code: 'ERR_INVALID_DATETIME' };
+    if (t > now + 5 * 60 * 1000) return { code: 'ERR_PUNCH_TIME_FUTURE' };
+    if (!opts.isAdmin) {
+      var todayStart = Math.floor((now + TPE) / DAY) * DAY - TPE;
+      var min = todayStart - MAKEUP_MAX_BACKDAYS * DAY;
+      if (t < min) {
+        return { code: 'ERR_MAKEUP_OUT_OF_WINDOW', params: { days: MAKEUP_MAX_BACKDAYS, from: dayKeyOf(min), to: dayKeyOf(now) } };
+      }
+    }
+    return null;
+  }
+  // C1：該日是否已有待審或已核准的假單（已退回的不算）
+  function hasActiveLeave(dayRecords) {
+    return (dayRecords || []).some(function (r) {
+      return r && (r.adjustmentType === '系統請假記錄' || /請假|休假/.test(r.type || '')) &&
+        (r.audit === '?' || r.audit === 'v');
+    });
+  }
+  // C3：第一組重疊的休息時段（頭尾相接不算）
+  function findBreakOverlap(breaks) {
+    var sorted = (breaks || []).slice().sort(function (x, y) { return String(x.start).localeCompare(String(y.start)); });
+    for (var i = 1; i < sorted.length; i++) {
+      if (String(sorted[i].start) < String(sorted[i - 1].end)) return { a: sorted[i - 1].name, b: sorted[i].name };
+    }
+    return null;
+  }
+  // C6 / C9：員工可否修改／刪除自己的申請（刪除 allowLeave 時也收請假／休假單）
+  function ownPendingRequestError(data, userId, opts) {
+    opts = opts || {};
+    if (!data) return 'ERR_NOT_FOUND';
+    if (data.userId !== userId) return 'ERR_NO_PERMISSION';
+    if (data.audit !== '?') return 'ERR_ALREADY_REVIEWED';
+    var isAdjust = data.adjustmentType === '補打卡';
+    var isLeave = data.adjustmentType === '系統請假記錄';
+    if (!(isAdjust || (opts.allowLeave && isLeave))) return 'ERR_NOT_ADJUSTMENT';
+    return null;
+  }
   var MAKEUP_REASONS = {
     phone: '手機異常', forgot: '忘記打卡', gps: '定位失敗',
     network: '網路異常', app: '系統異常', other: '其他',
@@ -211,6 +254,31 @@
     });
     return out;
   }
+  // C4：日狀態推導（_attendance.js _deriveDayReason 的移植）
+  // 已退回的不參與；假單 已核准 > 待審；還有待審補卡 → 審核中；補卡要上下班都齊才算通過
+  function _deriveDayReason(dayRecords) {
+    var recs = dayRecords || [];
+    var isIn = function (p) { return /上班|IN|in/i.test(p.type || ''); };
+    var isOut = function (p) { return /下班|OUT|out/i.test(p.type || ''); };
+    var countable = recs.filter(function (p) { return p.adjustmentType !== '補打卡' || p.audit === 'v'; });
+    var hasIn = countable.some(isIn), hasOut = countable.some(isOut);
+    var alive = recs.filter(function (p) { return p.audit !== 'x'; });
+    var isLeave = function (p) { return p.adjustmentType === '系統請假記錄' || /請假/.test(p.type || ''); };
+    var isVacation = function (p) { return /休假/.test(p.type || ''); };
+    var isAdjust = function (p) { return p.adjustmentType === '補打卡'; };
+    var has = function (kind, audit) { return alive.some(function (p) { return kind(p) && p.audit === audit; }); };
+
+    if (has(isLeave, 'v')) return 'STATUS_LEAVE_APPROVED';
+    if (has(isLeave, '?')) return 'STATUS_LEAVE_PENDING';
+    if (has(isVacation, 'v')) return 'STATUS_VACATION_APPROVED';
+    if (has(isVacation, '?')) return 'STATUS_VACATION_PENDING';
+    if (has(isAdjust, '?')) return 'STATUS_REPAIR_PENDING';
+    if (!hasIn && !hasOut) return 'STATUS_BOTH_MISSING';
+    if (!hasIn) return 'STATUS_PUNCH_IN_MISSING';
+    if (!hasOut) return 'STATUS_PUNCH_OUT_MISSING';
+    if (has(isAdjust, 'v')) return 'STATUS_REPAIR_APPROVED';
+    return 'STATUS_PUNCH_NORMAL';
+  }
   function summarizeByDay(docs) {
     var byDay = {};
     docs.forEach(function (r) {
@@ -243,22 +311,7 @@
       var isIn = function (p) { return /上班|IN|in/i.test(p.type); };
       var isOut = function (p) { return /下班|OUT|out/i.test(p.type); };
       var hasIn = countable.some(isIn), hasOut = countable.some(isOut);
-      var leaveRecord = day.record.find(function (p) { return p.adjustmentType === '系統請假記錄' || /請假/.test(p.type); });
-      var vacationRecord = day.record.find(function (p) { return /休假/.test(p.type); });
-      var adjustRecord = day.record.find(function (p) { return p.adjustmentType === '補打卡'; });
-      var ok = function (r) { return r && r.audit === 'v'; };
-      var pending = function (r) { return r && r.audit === '?'; };
-
-      var reason = 'STATUS_PUNCH_NORMAL';
-      if (ok(leaveRecord)) reason = 'STATUS_LEAVE_APPROVED';
-      else if (pending(leaveRecord)) reason = 'STATUS_LEAVE_PENDING';
-      else if (ok(vacationRecord)) reason = 'STATUS_VACATION_APPROVED';
-      else if (pending(vacationRecord)) reason = 'STATUS_VACATION_PENDING';
-      else if (ok(adjustRecord)) reason = 'STATUS_REPAIR_APPROVED';
-      else if (pending(adjustRecord)) reason = 'STATUS_REPAIR_PENDING';
-      else if (!hasIn && !hasOut) reason = 'STATUS_BOTH_MISSING';
-      else if (!hasIn) reason = 'STATUS_PUNCH_IN_MISSING';
-      else if (!hasOut) reason = 'STATUS_PUNCH_OUT_MISSING';
+      var reason = _deriveDayReason(day.record);
 
       var hours = 0, punchInTime = '', punchOutTime = '';
       if (hasIn) punchInTime = countable.find(isIn).time;
@@ -720,6 +773,8 @@
       if (!s.ok) return { ok: false, code: s.code };
       var punchDate = p.datetime ? new Date(p.datetime) : new Date();
       if (!isReasonableAttendanceDate(punchDate)) return { ok: false, code: 'ERR_INVALID_DATETIME' };
+      var timeErr = checkMakeupTime(punchDate);
+      if (timeErr) return { ok: false, code: timeErr.code, params: timeErr.params };
       var vLat = null, vLng = null;
       if (p.lat !== undefined && p.lng !== undefined) {
         var v = validateCoordinates(p.lat, p.lng);
@@ -746,6 +801,8 @@
       if (!isValidPunchType(p.type)) return { ok: false, code: 'ERR_INVALID_PUNCH_TYPE' };
       var punchDate = p.datetime ? new Date(p.datetime) : new Date();
       if (!isReasonableAttendanceDate(punchDate)) return { ok: false, code: 'ERR_INVALID_DATETIME' };
+      var timeErr = checkMakeupTime(punchDate, { isAdmin: true });
+      if (timeErr) return { ok: false, code: timeErr.code, params: timeErr.params };
       var vLat = null, vLng = null;
       if (p.lat !== undefined && p.lng !== undefined && p.lat !== null && p.lng !== null) {
         var v = validateCoordinates(p.lat, p.lng);
@@ -779,11 +836,11 @@
       if (!p.datetime) return { ok: false, code: 'ERR_INVALID_DATETIME', msg: '缺少 datetime' };
       var newDate = new Date(p.datetime);
       if (!isReasonableAttendanceDate(newDate)) return { ok: false, code: 'ERR_INVALID_DATETIME' };
+      var timeErr = checkMakeupTime(newDate);
+      if (timeErr) return { ok: false, code: timeErr.code, params: timeErr.params };
       var d = findDoc(id);
-      if (!d) return { ok: false, code: 'ERR_NOT_FOUND', msg: '申請不存在' };
-      if (d.userId !== s.user.userId) return { ok: false, code: 'ERR_NO_PERMISSION', msg: '只能修改自己的補卡申請' };
-      if (d.audit !== '?') return { ok: false, code: 'ERR_ALREADY_REVIEWED', msg: '此申請已審核（已核准或已退回），不能再修改' };
-      if (d.adjustmentType !== '補打卡') return { ok: false, code: 'ERR_NOT_ADJUSTMENT', msg: "僅能修改 adjustmentType='補打卡' 的紀錄" };
+      var ownErr = ownPendingRequestError(d, s.user.userId);
+      if (ownErr) return { ok: false, code: ownErr };
       var reasonCode = given ? String(p.reason) : String(d.makeupReason || '');
       d.timestamp = newDate.getTime();
       d.note = formatMakeupNote(reasonCode, rawNote);
@@ -799,10 +856,9 @@
       if (!id) return { ok: false, code: 'ERR_MISSING_ID', msg: '缺少申請 id' };
       if (!isValidDocId(id)) return { ok: false, code: 'ERR_MISSING_ID', msg: '申請 id 格式不正確' };
       var d = findDoc(id);
-      if (!d) return { ok: false, code: 'ERR_NOT_FOUND', msg: '申請不存在' };
-      if (d.userId !== s.user.userId) return { ok: false, code: 'ERR_NO_PERMISSION', msg: '只能刪除自己的補卡申請' };
-      if (d.audit !== '?') return { ok: false, code: 'ERR_ALREADY_REVIEWED', msg: '此申請已審核（已核准或已退回），不能再刪除' };
-      if (d.adjustmentType !== '補打卡') return { ok: false, code: 'ERR_NOT_ADJUSTMENT', msg: "僅能刪除 adjustmentType='補打卡' 的紀錄" };
+      // C6：自己「待審」的補卡或請假／休假單都可以取消（照片存在同一筆，一起消失）
+      var ownErr = ownPendingRequestError(d, s.user.userId, { allowLeave: true });
+      if (ownErr) return { ok: false, code: ownErr };
       removeDoc(id);
       return { ok: true, code: 'DELETE_ADJUST_REQUEST_SUCCESS', deletedId: id };
     },
@@ -956,6 +1012,12 @@
       var typeText = leaveGroupOf(kind);
       if (!typeText) return { ok: false, code: 'ERR_INVALID_LEAVE_TYPE' };
       if (['leave', 'vacation', '請假', '休假'].indexOf(String(p.type)) < 0) return { ok: false, code: 'ERR_INVALID_LEAVE_TYPE' };
+      // C1：同一天已有待審或已核准的假單就拒絕
+      var leaveDay = dayKeyOf(punchDate.getTime());
+      var sameDay = state.attendance.filter(function (d) {
+        return d.userId === s.user.userId && dayKeyOf(d.timestamp) === leaveDay;
+      });
+      if (hasActiveLeave(sameDay)) return { ok: false, code: 'ERR_LEAVE_DUPLICATE' };
       var now = Date.now(), id = newId();
       var doc = {
         id: id, timestamp: punchDate.getTime(), userId: s.user.userId, dept: s.user.dept || '', name: s.user.name || '',
@@ -965,7 +1027,7 @@
       };
       if (proof) { doc.proofPhoto = proof; doc.hasProof = true; }
       state.attendance.push(doc);
-      push('admins', '📋 新' + typeText + '申請：' + s.user.name + ' ' + p.date + ' ' + kind + (proof ? '（已附證明照片）' : ''));
+      push('admins(排除申請人)', '📋 新' + typeText + '申請：' + s.user.name + ' ' + p.date + ' ' + kind + (proof ? '（已附證明照片）' : ''));
       return { ok: true, msg: typeText === '請假' ? '請假申請已提交' : '休假申請已提交', id: id };
     },
     getLeaveProof: function (p) {
@@ -1202,6 +1264,9 @@
         if (em <= sm) return { ok: false, code: 'ERR_BREAK_TIME_ORDER', msg: 'end must be later than start' };
         cleaned.push({ name: name, start: start, end: end });
       }
+      // C3：時段重疊就拒絕，params 帶出是哪兩段
+      var overlap = findBreakOverlap(cleaned);
+      if (overlap) return { ok: false, code: 'ERR_BREAK_OVERLAP', params: overlap };
       state.breaks = cleaned;
       return { ok: true, breaks: cleaned };
     },
@@ -1487,6 +1552,12 @@
     unhandled: function () { return calls.filter(function (c) { return c.result && c.result.code === 'ERR_MOCK_UNHANDLED'; }); },
     failures: function () { return calls.filter(function (c) { return c.result && c.result.ok === false; }); },
     handledActions: function () { return Object.keys(handlers); },
+    /** 與後端同名的純函式（給測試／除錯對照用） */
+    rules: {
+      summarizeByDay: summarizeByDay, detectAbnormal: detectAbnormal, deriveDayReason: _deriveDayReason,
+      checkMakeupTime: checkMakeupTime, hasActiveLeave: hasActiveLeave, findBreakOverlap: findBreakOverlap,
+      ownPendingRequestError: ownPendingRequestError,
+    },
     /** 目前某員工某月的日狀態（除錯用，等同 getCalendarSummary 的 dailyStatus） */
     dailyStatus: function (userId, month) { return summarizeByDay(monthDocs(userId, month || dayKeyOf(Date.now()).slice(0, 7))); },
     get users() {

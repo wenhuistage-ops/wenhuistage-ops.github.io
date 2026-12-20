@@ -114,7 +114,8 @@
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'pwa-banner-close';
-    close.setAttribute('aria-label', tr('PWA_LATER', '稍後再說'));
+    // A28：旁邊已經有一顆文字鈕叫「稍後再說」，✕ 用「關閉」才不會兩顆同名
+    close.setAttribute('aria-label', tr('BTN_CLOSE', '關閉'));
     close.textContent = '✕';
     close.style.cssText = 'background:transparent;border:none;font-size:16px;cursor:pointer;padding:4px 6px;min-width:44px;min-height:44px';
     close.onclick = () => { dismissBanner(); if (opts.onDismiss) opts.onDismiss(); };

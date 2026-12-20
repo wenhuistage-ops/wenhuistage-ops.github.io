@@ -229,6 +229,15 @@ function _detectGeoPlatform() {
 function _closeGeoHelp() {
     if (_geoHelpEl && _geoHelpEl.parentNode) _geoHelpEl.parentNode.removeChild(_geoHelpEl);
     _geoHelpEl = null;
+    document.removeEventListener('keydown', _onGeoHelpKeydown, true);
+}
+
+// A8：Esc 可以關掉定位引導視窗
+function _onGeoHelpKeydown(e) {
+    if (e.key === 'Escape' || e.key === 'Esc') {
+        e.preventDefault();
+        _closeGeoHelp();
+    }
 }
 
 // 定位引導步驟：[翻譯鍵, 中文 fallback]，i18n 未載入時仍可顯示
@@ -297,7 +306,8 @@ function showLocationPermissionHelp(opts) {
     intro.style.cssText = 'color:#4b5563;margin-bottom:14px';
 
     const ol = document.createElement('ol');
-    ol.style.cssText = 'margin:0 0 18px 0;padding-left:22px;display:flex;flex-direction:column;gap:8px';
+    // A8：Tailwind 的 preflight 會把 ol 的編號拿掉，這裡明確指定 decimal 才看得到 1. 2. 3.
+    ol.style.cssText = 'margin:0 0 18px 0;padding-left:24px;display:flex;flex-direction:column;gap:8px;list-style:decimal outside';
     steps.forEach((s) => {
         const li = document.createElement('li');
         li.textContent = s; // textContent：避免任何 XSS
@@ -316,14 +326,15 @@ function showLocationPermissionHelp(opts) {
     if (opts.secondary && typeof opts.secondary.onClick === 'function') {
         const secBtn = document.createElement('button');
         secBtn.textContent = opts.secondary.label || tr_geo('LOC_HELP_SECONDARY_DEFAULT', '其他方式');
-        secBtn.style.cssText = 'background:#f3f4f6;color:#374151;border:none;border-radius:12px;padding:11px;font-weight:600;font-size:14px;cursor:pointer';
+        secBtn.style.cssText = 'background:#f3f4f6;color:#374151;border:none;border-radius:12px;padding:11px;min-height:44px;font-weight:600;font-size:14px;cursor:pointer';
         secBtn.onclick = () => { _closeGeoHelp(); opts.secondary.onClick(); };
         btnRow.appendChild(secBtn);
     }
 
     const closeBtn = document.createElement('button');
     closeBtn.textContent = tr_geo('LOCATION_HELP_CLOSE', '關閉');
-    closeBtn.style.cssText = 'background:transparent;color:#6b7280;border:none;padding:6px;font-size:14px;cursor:pointer';
+    // A15：觸控目標至少 44px 高
+    closeBtn.style.cssText = 'background:transparent;color:#6b7280;border:none;padding:6px;min-height:44px;font-size:14px;cursor:pointer';
     closeBtn.onclick = _closeGeoHelp;
     btnRow.appendChild(closeBtn);
 
@@ -336,6 +347,8 @@ function showLocationPermissionHelp(opts) {
     overlay.addEventListener('click', (e) => { if (e.target === overlay) _closeGeoHelp(); });
     document.body.appendChild(overlay);
     _geoHelpEl = overlay;
+    document.addEventListener('keydown', _onGeoHelpKeydown, true);
+    try { retryBtn.focus(); } catch (_) { /* ignore */ }
 }
 
 // 取翻譯（無 i18n 時用中文 fallback），params 用於 {app} 之類的變數替換

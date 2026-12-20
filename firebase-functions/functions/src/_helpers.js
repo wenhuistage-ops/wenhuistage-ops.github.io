@@ -338,6 +338,91 @@ function isReasonableAttendanceDate(d) {
 }
 
 /**
+ * C2：補卡時間是否合理（adjustPunch / updateAdjustRequest / adjustPunchAsAdmin 共用）。
+ *
+ * - 不可晚於現在（容許 5 分鐘誤差：手機時鐘與伺服器不同步）→ ERR_PUNCH_TIME_FUTURE
+ * - 員工補卡不可早於「台北今天 00:00 往前 45 天」→ ERR_MAKEUP_OUT_OF_WINDOW
+ *   （與前端 js/punch/make-up.js 的 MAKEUP_MAX_BACKDAYS / getMakeupMinDate 同一規則）
+ * - 管理員代補（isAdmin）不受 45 天限制
+ *
+ * 只管「補卡」：請假（submitLeave）可以是未來日期、04:00 排程的虛擬卡直接寫入，都不走這裡。
+ *
+ * @param {Date} d 補卡時間
+ * @param {{ isAdmin?: boolean, now?: number }} [opts] now 為測試用（毫秒）
+ * @returns {null | { code: string, params?: object }} 合理回 null
+ */
+const MAKEUP_MAX_BACKDAYS = 45;
+const MAKEUP_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+function checkMakeupTime(d, opts = {}) {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const TPE_MS = 8 * 60 * 60 * 1000;
+  const now = opts.now == null ? Date.now() : opts.now;
+  const t = d instanceof Date ? d.getTime() : NaN;
+  if (isNaN(t)) return { code: "ERR_INVALID_DATETIME" };
+  if (t > now + MAKEUP_FUTURE_TOLERANCE_MS) return { code: "ERR_PUNCH_TIME_FUTURE" };
+  if (!opts.isAdmin) {
+    // 台北今天 00:00（以 UTC 毫秒表示）
+    const todayStart = Math.floor((now + TPE_MS) / DAY_MS) * DAY_MS - TPE_MS;
+    const min = todayStart - MAKEUP_MAX_BACKDAYS * DAY_MS;
+    if (t < min) {
+      const ymd = (ms) => new Date(ms + TPE_MS).toISOString().slice(0, 10);
+      return {
+        code: "ERR_MAKEUP_OUT_OF_WINDOW",
+        params: { days: MAKEUP_MAX_BACKDAYS, from: ymd(min), to: ymd(now) },
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * C1：該日是否已有「待審或已核准」的請假／休假單。
+ * 已退回（audit='x'）的不算，員工可以重送。
+ * @param {Array<{adjustmentType?:string,type?:string,audit?:string}>} dayRecords 該員工該日的 attendance
+ */
+function hasActiveLeave(dayRecords) {
+  return (dayRecords || []).some(
+    (r) =>
+      r &&
+      (r.adjustmentType === "系統請假記錄" || /請假|休假/.test(r.type || "")) &&
+      (r.audit === "?" || r.audit === "v")
+  );
+}
+
+/**
+ * C3：找出第一組重疊的休息時段（頭尾相接不算重疊，例如 12:00–13:00 與 13:00–13:30）。
+ * @param {Array<{name:string,start:string,end:string}>} breaks start/end 為已驗證的 'HH:MM'
+ * @returns {null | { a: string, b: string }} 重疊的兩段名稱；沒有重疊回 null
+ */
+function findBreakOverlap(breaks) {
+  // 'HH:MM' 定長，可直接字串比較
+  const sorted = [...(breaks || [])].sort((x, y) => String(x.start).localeCompare(String(y.start)));
+  for (let i = 1; i < sorted.length; i++) {
+    if (String(sorted[i].start) < String(sorted[i - 1].end)) {
+      return { a: sorted[i - 1].name, b: sorted[i].name };
+    }
+  }
+  return null;
+}
+
+/**
+ * C6 / C9：員工可否修改／刪除自己的申請（updateAdjustRequest / deleteAdjustRequest 共用，
+ * 在 transaction 內呼叫）。
+ * - 只能動自己的、且仍待審（audit='?'）的申請
+ * - 修改：只收補打卡；刪除（allowLeave）：補打卡與請假／休假單都可以
+ * @returns {null | string} 可以回 null，否則回錯誤碼
+ */
+function ownPendingRequestError(data, userId, opts = {}) {
+  if (!data) return "ERR_NOT_FOUND";
+  if (data.userId !== userId) return "ERR_NO_PERMISSION";
+  if (data.audit !== "?") return "ERR_ALREADY_REVIEWED";
+  const isAdjust = data.adjustmentType === "補打卡";
+  const isLeave = data.adjustmentType === "系統請假記錄";
+  if (!(isAdjust || (opts.allowLeave && isLeave))) return "ERR_NOT_ADJUSTMENT";
+  return null;
+}
+
+/**
  * 截斷自由文字欄位（note / reason 等）。
  * 無上限的字串會撐爆 attendanceMonthly 聚合 doc（Firestore 1MiB 上限），
  * 導致月曆 500 或聚合永久失效。500 字對正當用途綽綽有餘，靜默截斷即可。
@@ -656,40 +741,6 @@ async function createOneTimeToken(userId) {
 }
 
 /**
- * 一次性 token 換 sessionToken（對應 GS verifyOneTimeToken_）
- */
-async function consumeOneTimeToken(oneTimeToken) {
-  const ref = db.collection(COLLECTIONS.ONE_TIME_TOKENS).doc(oneTimeToken);
-  const sessionToken = db.collection(COLLECTIONS.SESSIONS).doc().id;
-
-  // 用 transaction 讓「檢查 used → 標記 used」原子化（L2）：
-  // 原本 get 與 update 分離，兩個併發請求可同時通過 used 檢查各換一個 session，
-  // 破壞一次性語意。交易內若 used 已被搶先標記則放棄。
-  try {
-    const ok = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists) return false;
-      const data = snap.data();
-      if (data.used) return false;
-      const expiredAt = data.expiredAt?.toMillis?.() ?? data.expiredAt ?? 0;
-      if (expiredAt > 0 && Date.now() > expiredAt) return false;
-
-      tx.set(db.collection(COLLECTIONS.SESSIONS).doc(sessionToken), {
-        userId: data.userId,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        expiredAt: new Date(Date.now() + SESSION_TTL_MS),
-      });
-      tx.update(ref, { used: true, consumedAt: admin.firestore.FieldValue.serverTimestamp() });
-      return true;
-    });
-    return ok ? sessionToken : null;
-  } catch (err) {
-    console.error("consumeOneTimeToken 交易失敗:", err?.message);
-    return null;
-  }
-}
-
-/**
  * 儲存 LINE OAuth state（M5）：getLoginUrl 產生 state 時寫入，
  * getProfile 於後端一次性比對，防止純前端 state 檢查被 curl 直呼 getProfile 繞過。
  */
@@ -728,17 +779,25 @@ async function consumeOAuthState(state) {
 }
 
 /**
- * 取得管理員清單（dept === '管理員'）— in-process cache，TTL 5 分鐘
+ * 取得「在職」管理員清單（dept === '管理員' 且狀態為啟用）— in-process cache，TTL 5 分鐘
  *
- * 為什麼快取：每次打卡 / 申請會 fire-and-forget notifyAdmins → getAdminList，
+ * 為什麼快取：每次打卡 / 申請都會 notifyAdmins → getAdminList，
  * 短時間連續打卡會重複跑同一 query。
  *
- * 取捨：dept 變更後最多 5 分鐘才在通知端生效，可接受。
+ * C7：停用 / 已離職 / 未啟用的管理員不再收通知（狀態判斷與 verifySession 同一慣例：
+ * 空值視為啟用）。只影響「通知對象」；權限判斷走 verifyAdmin，不經過這裡。
+ *
+ * 取捨：dept / status 變更後最多 5 分鐘才在通知端生效，可接受。
  *
  * @returns {Promise<Array<{userId, name, dept}>>}
  */
 const ADMIN_LIST_CACHE_TTL_MS = 5 * 60 * 1000;
 let _adminListCache = null; // { value, expiry }
+
+/** 員工 doc 是否為「在職管理員」（通知對象） */
+function isActiveAdmin(emp) {
+  return !!emp && emp.dept === "管理員" && (emp.status || "啟用") === "啟用";
+}
 
 async function getAdminList() {
   if (_adminListCache && _adminListCache.expiry > Date.now()) {
@@ -748,11 +807,13 @@ async function getAdminList() {
     .collection(COLLECTIONS.EMPLOYEES)
     .where("dept", "==", "管理員")
     .get();
-  const value = snap.docs.map((doc) => ({
-    userId: doc.id,
-    name: doc.data().name || "",
-    dept: doc.data().dept || "",
-  }));
+  const value = snap.docs
+    .filter((doc) => isActiveAdmin(doc.data()))
+    .map((doc) => ({
+      userId: doc.id,
+      name: doc.data().name || "",
+      dept: doc.data().dept || "",
+    }));
   _adminListCache = { value, expiry: Date.now() + ADMIN_LIST_CACHE_TTL_MS };
   return value;
 }
@@ -796,11 +857,10 @@ async function sendLinePush(userId, message, accessToken) {
 
 /**
  * 通知所有管理員（對應 GS notifyAdmins）
- * 異步發送，回傳成功 / 失敗計數
+ * 回傳成功 / 失敗計數；本身不會 throw（例外都接住只記 log）。
  *
- * 重要：呼叫端應「不 await」此函式（fire-and-forget），
- * 才能立即回應前端不阻塞。Cloud Function 會等所有非同步工作完成才結束實例，
- * 所以即使前端已收到回應，通知仍會送出。
+ * C8：呼叫端要 `await`（外面再包 try/catch 只記 log）。onCall 一回應，實例的 CPU
+ * 就可能被凍結，沒等完的 LINE 推播會漏送——以前 fire-and-forget 就是這樣偶爾掉通知。
  *
  * @param {string|Object} message - 通知文字或 LINE message 物件
  * @param {string} accessToken - LINE_CHANNEL_ACCESS_TOKEN.value()
@@ -873,6 +933,11 @@ module.exports = {
   isValidPunchType,
   isValidDocId,
   isReasonableAttendanceDate,
+  MAKEUP_MAX_BACKDAYS,
+  checkMakeupTime,
+  hasActiveLeave,
+  findBreakOverlap,
+  ownPendingRequestError,
   clampText,
   MAKEUP_REASONS,
   makeupReasonLabel,
@@ -887,9 +952,9 @@ module.exports = {
   bumpLocationsVersion,
   upsertEmployee,
   createOneTimeToken,
-  consumeOneTimeToken,
   saveOAuthState,
   consumeOAuthState,
+  isActiveAdmin,
   getAdminList,
   invalidateAdminListCache,
   sendLinePush,

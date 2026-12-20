@@ -29,9 +29,44 @@
     };
     // U-M8：一律把後端錯誤碼翻成人話，找不到翻譯就退回通用文案。
     // 絕不把 res.code / res.msg / err.message 直接顯示給員工。
-    const errText = (err, fallbackKey) => (typeof apiErrorText === 'function'
-        ? apiErrorText(err, fallbackKey)
-        : tt(fallbackKey || 'UNKNOWN_ERROR', '發生未知錯誤，請稍後重試'));
+    // 錯誤碼帶參數時（例：ERR_MAKEUP_OUT_OF_WINDOW 的 {days}/{from}/{to}）要把 res.params
+    // 一起交給 t()，否則佔位符會原樣露出來。
+    const errText = (err, fallbackKey) => {
+        const code = err && typeof err === 'object' ? err.code : '';
+        if (code && /^[A-Z][A-Z0-9_]{2,}$/.test(code) && typeof t === 'function') {
+            const v = t(code, err.params || {});
+            if (v && v !== code) return v;
+        }
+        return (typeof apiErrorText === 'function')
+            ? apiErrorText(err, fallbackKey)
+            : tt(fallbackKey || 'UNKNOWN_ERROR', '發生未知錯誤，請稍後重試');
+    };
+
+    // 後端存的補卡原因是中文（_helpers.js MAKEUP_REASONS），反查代碼才能翻成使用者的語言
+    const MAKEUP_REASON_ZH_TO_CODE = {
+        '手機異常': 'phone', '忘記打卡': 'forgot', '定位失敗': 'gps',
+        '網路異常': 'network', '系統異常': 'app', '其他': 'other',
+    };
+
+    /**
+     * 拆開補卡備註。後端格式：`[員工補卡] 原因｜備註`（原因與備註都可缺）。
+     * @returns {{reasonText: string, note: string}} reasonText 已翻成目前語言
+     */
+    function _splitMakeupNote(raw) {
+        const parts = String(raw || '').replace(/^\[員工補卡\]\s*/, '').split('｜');
+        let reasonText = '';
+        const code = MAKEUP_REASON_ZH_TO_CODE[parts[0]];
+        if (code) {
+            reasonText = tt('MAKEUP_REASON_' + code.toUpperCase(), parts[0]);
+            parts.shift();
+        }
+        return { reasonText, note: parts.join('｜').trim() };
+    }
+
+    /** 假別（病假／年假…）翻成目前語言；admin.js 的 leaveKindLabel 沒載到時原樣顯示 */
+    const leaveKindText = (raw) => (typeof leaveKindLabel === 'function' ? leaveKindLabel(raw) : String(raw || ''));
+    /** 類型（上班／下班／請假／休假）翻成目前語言 */
+    const typeLabel = (type) => (type ? tt(type, type) : '');
 
     /**
      * 載入「我的申請」列表
@@ -127,14 +162,25 @@
 
             const safeId = String(r.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
 
-            // 區分假單（請假/休假）與補打卡：假單標題顯示類型＋原因，且不提供修改/刪除
-            // （updateAdjustRequest/deleteAdjustRequest 僅適用補打卡）。
+            // 區分假單（請假/休假）與補打卡：假單標題顯示類型＋假別。
+            // 待審的補卡可以修改與刪除；待審的假單只能刪除（A31：員工自己取消），
+            // 不能修改（updateAdjustRequest 只收補打卡，會回 ERR_NOT_ADJUSTMENT）。
             // kind 來自新版後端；未部署前用 type（請假/休假）當後備判斷，確保前後端部署順序無關
             const isLeave = r.kind === 'leave' || r.type === '請假' || r.type === '休假';
+            // A14：類型與假別都翻成使用者的語言
             const titleText = isLeave
-                ? (typeText + (r.remark ? '：' + r.remark : ''))
+                ? (typeLabel(typeText) + (r.remark ? '：' + leaveKindText(r.remark) : ''))
                 : tt('PUNCH_' + (typeText === '上班' ? 'IN' : 'OUT'), typeText);
             const canEdit = isPending && !isLeave;
+            const canDelete = isPending;
+            // A17：列表要看得到原因與備註
+            const noteInfo = isLeave ? { reasonText: '', note: String(r.note || '').trim() } : _splitMakeupNote(r.note);
+            const noteHtml = (noteInfo.reasonText || noteInfo.note)
+                ? `<p class="text-xs text-gray-600 dark:text-gray-300 mt-1 break-words">${[
+                    noteInfo.reasonText ? escapeHtml(tt('MAKEUP_REASON_LABEL', '補卡原因：') + noteInfo.reasonText) : '',
+                    noteInfo.note ? escapeHtml(tt('RECORD_NOTE_PREFIX', '備註：') + noteInfo.note) : '',
+                ].filter(Boolean).join('<br>')}</p>`
+                : '';
             const rejectReasonHtml = (audit === 'x' && r.rejectReason)
                 ? `<p class="text-xs text-red-600 dark:text-red-300 mt-1">${tt('MY_REQUESTS_REJECT_REASON', '退回原因：')}${escapeHtml(r.rejectReason)}</p>`
                 : '';
@@ -154,18 +200,20 @@
                         <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
                             ${tt('MY_REQUESTS_APPLY_TIME', '申請時間：')}${appTime}
                         </p>
+                        ${noteHtml}
                         ${rejectReasonHtml}
                     </div>
-                    ${canEdit ? `
-                        <div class="flex flex-col gap-1 shrink-0">
-                            <button class="my-req-edit-btn px-3 py-1 text-xs font-medium rounded
+                    ${canDelete ? `
+                        <div class="flex flex-col gap-2 shrink-0">
+                            ${canEdit ? `
+                            <button class="my-req-edit-btn px-3 py-1 text-sm font-medium rounded
                                            bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-200
                                            border border-indigo-300 dark:border-indigo-700
                                            hover:bg-indigo-100 dark:hover:bg-indigo-900/50"
                                     data-id="${safeId}">
                                 ${tt('BTN_EDIT', '修改')}
-                            </button>
-                            <button class="my-req-delete-btn px-3 py-1 text-xs font-medium rounded
+                            </button>` : ''}
+                            <button class="my-req-delete-btn px-3 py-1 text-sm font-medium rounded
                                            bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-200
                                            border border-red-300 dark:border-red-700
                                            hover:bg-red-100 dark:hover:bg-red-900/50"
@@ -224,7 +272,7 @@
                     <button id="my-req-edit-close" class="text-gray-500 hover:text-gray-800 dark:text-gray-300 dark:hover:text-white text-2xl leading-none" aria-label="${escapeHtml(tt('BTN_CLOSE', '關閉'))}">&times;</button>
                 </div>
                 <p class="text-sm text-gray-600 dark:text-gray-300 mb-1">
-                    ${tt('LABEL_TYPE', '類型')}：<span class="font-semibold">${escapeHtml(item.type || '')}</span>
+                    ${tt('LABEL_TYPE', '類型')}：<span class="font-semibold">${escapeHtml(typeLabel(item.type))}</span>
                 </p>
                 <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">
                     ${tt('MY_REQUESTS_ORIGINAL', '原時間')}：${escapeHtml(item.targetTime || '')}
@@ -242,8 +290,9 @@
                         <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                             ${tt('NOTE_LABEL', '備註（可選）')}
                         </label>
-                        <input type="text" id="my-req-edit-note"
-                               placeholder="${tt('MY_REQUESTS_NOTE_PLACEHOLDER', '修改原因 / 補充說明')}"
+                        <input type="text" id="my-req-edit-note" maxlength="200"
+                               value="${escapeHtml(_splitMakeupNote(item.note).note)}"
+                               placeholder="${escapeHtml(tt('MY_REQUESTS_NOTE_PLACEHOLDER', '修改原因 / 補充說明'))}"
                                class="w-full p-2 rounded border border-gray-300 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
                     </div>
                 </div>
@@ -260,6 +309,8 @@
             </div>
         `);
         document.body.appendChild(modal);
+        // A3：與送出補卡同一套時間限制（最近 45 天～現在）；min/max 用 JS 設，不受 DOMPurify 影響
+        if (typeof _applyMakeupDateLimits === 'function') _applyMakeupDateLimits(modal);
 
         // U-M12：開啟時焦點移進 modal、Esc 可關、關閉後焦點還原
         const removeModal = () => modal.remove();
@@ -282,6 +333,8 @@
                 showNotification(tt('MSG_PLEASE_SELECT_REPAIR_DATETIME', '請選擇日期時間'), 'error');
                 return;
             }
+            // A3：修改後的時間一樣不能是未來、也不能超出可補範圍（validateAdjustTime 會自己提示）
+            if (typeof validateAdjustTime === 'function' && !validateAdjustTime(datetime)) return;
 
             const submitBtn = $('my-req-edit-submit');
             submitBtn.disabled = true;
@@ -329,8 +382,13 @@
             showNotification(tt('MSG_NOT_FOUND', '找不到該申請'), 'error');
             return;
         }
-        const confirmMsg = tt('MY_REQUESTS_DELETE_CONFIRM', '確定要刪除這筆補卡申請？此操作無法復原。') +
-            `\n\n${item.type || ''} @ ${item.targetTime || ''}`;
+        const isLeave = item.kind === 'leave' || item.type === '請假' || item.type === '休假';
+        // 假單只有日期有意義（時間是系統填的），補卡才顯示到分鐘
+        const confirmMsg = (isLeave
+            ? tt('MY_REQUESTS_DELETE_LEAVE_CONFIRM', '確定要取消這筆請假申請？此操作無法復原。') +
+                `\n\n${typeLabel(item.type)}${item.remark ? '：' + leaveKindText(item.remark) : ''} @ ${item.date || String(item.targetTime || '').slice(0, 10)}`
+            : tt('MY_REQUESTS_DELETE_CONFIRM', '確定要刪除這筆補卡申請？此操作無法復原。') +
+                `\n\n${typeLabel(item.type)} @ ${item.targetTime || ''}`);
         const confirmed = typeof showConfirmDialog === 'function'
             ? await showConfirmDialog(confirmMsg, { variant: 'danger' })
             : window.confirm(confirmMsg);

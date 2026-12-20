@@ -185,8 +185,9 @@ function handleSessionExpired(code) {
   try { if (typeof clearUserState === "function") clearUserState(); } catch (_) { /* ignore */ }
 
   // 停用帳號要講「帳號被停用」，講「請重新登入」只會讓人一直重登
-  const msgKey = (code === "ERR_ACCOUNT_INACTIVE") ? "ERR_ACCOUNT_INACTIVE" : "PLEASE_RELOGIN";
-  const msg = (typeof t === "function") ? t(msgKey) : "請重新登入";
+  const msgKey = (code === "ERR_ACCOUNT_INACTIVE") ? "ERR_ACCOUNT_INACTIVE" : "LOGIN_NOTICE_SESSION_EXPIRED";
+  let msg = (typeof t === "function") ? t(msgKey) : msgKey;
+  if (!msg || msg === msgKey) msg = "登入已過期，請重新登入";
   // 延遲一拍再顯示：呼叫端拿到回應後通常會自己 showNotification(t(res.code))，
   // 那則「Session 已過期」會蓋掉我們的訊息。最後說話的才是使用者看到的。
   setTimeout(() => {
@@ -196,6 +197,9 @@ function handleSessionExpired(code) {
   }, 60);
 
   if (!hadToken) return;
+  // A9：提示 2 秒就隨著換頁消失，離職／停用的人只看到登入頁、不知道為什麼。
+  // 把原因記在 sessionStorage，登入頁載入時由 app.js 顯示在狀態文字上（顯示一次就清掉）。
+  try { sessionStorage.setItem("loginNotice", msgKey); } catch (_) { /* ignore */ }
   // 留 2 秒讓使用者看完通知再導回登入畫面（與 app.js 登出同一個目的地）
   setTimeout(() => {
     try { window.location.href = "/index.html"; } catch (_) { /* ignore */ }

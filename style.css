@@ -169,7 +169,10 @@ html.dark .btn-secondary:hover {
         position: fixed;
         top: 1rem;
         right: 1rem;
-        z-index: 50;
+        /* A7：要在所有彈窗之上（補卡彈窗 60、管理員彈窗 1200、確認框 9999、定位引導 10000、
+           頂端進度條 10050），否則彈窗裡送出失敗的提示會被遮罩蓋住看不到 */
+        z-index: 10060;
+        max-width: calc(100vw - 2rem);
         border-radius: 0.5rem;
         padding: 1rem 1.5rem;
         box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
@@ -264,19 +267,17 @@ html.dark .btn-secondary:hover {
     color: #9a3412;
 }
 
-.day-cell.leave-approved {
-    background-color: #c7d2fe;
-    color: #3730a3;
+/* A10：「請假已核准」原本是靛藍（#c7d2fe），和「補卡已核准」的藍（#bfdbfe）幾乎分不出來，
+   改成粉紅；請假與休假在員工端已合成一種（A16），兩者同色，圖例才對得上。 */
+.day-cell.leave-approved,
+.day-cell.vacation-approved {
+    background-color: #fbcfe8;
+    color: #9d174d;
 }
 
 .day-cell.vacation-pending {
-    background-color: #fce7f3;
-    color: #be185d;
-}
-
-.day-cell.vacation-approved {
-    background-color: #d1d5ff;
-    color: #4c1d95;
+    background-color: #fed7aa;
+    color: #9a3412;
 }
 
 /* U-L2：3.32:1 → 6.73:1 */
@@ -348,24 +349,17 @@ html.dark .day-cell.approved-virtual {
     color: #bfdbfe;
 }
 
-html.dark .day-cell.leave-pending {
-    background-color: #92400e;
-    color: #fde68a;
-}
-
-html.dark .day-cell.leave-approved {
-    background-color: #3730a3;
-    color: #e0e7ff;
-}
-
+/* A10：深色的「請假審核中」原本和 pending-adjustment 同色，改成橘色系才分得出來 */
+html.dark .day-cell.leave-pending,
 html.dark .day-cell.vacation-pending {
-    background-color: #831843;
-    color: #fbcfe8;
+    background-color: #9a3412;
+    color: #fed7aa;
 }
 
+html.dark .day-cell.leave-approved,
 html.dark .day-cell.vacation-approved {
-    background-color: #4c1d95;
-    color: #e9d5ff;
+    background-color: #9d174d;
+    color: #fce7f3;
 }
 
 /* dark:bg-blue-800, dark:text-blue-300 */
@@ -427,7 +421,9 @@ html.dark .leaflet-control-attribution {
     position: fixed;
     right: 18px;
     bottom: 18px;
-    z-index: 9999;
+    /* A19：原本 9999 會浮在所有彈窗之上、蓋住彈窗右下角的按鈕。
+       降到彈窗（最低 60）之下；支援 :has() 的瀏覽器在有彈窗時直接隱藏（見下方）。 */
+    z-index: 40;
     width: 56px;
     height: 56px;
     border-radius: 9999px;
@@ -449,6 +445,67 @@ html.dark .leaflet-control-attribution {
 
 #floating-line-btn.hidden {
     display: none !important;
+}
+
+/* A19：有強制回應的彈窗開著時隱藏圓鈕（關閉的彈窗 style 會帶 display: none，動態彈窗關閉即移除） */
+body:has([aria-modal="true"]:not([style*="display: none"])) #floating-line-btn {
+    display: none;
+}
+
+/* A19：頁面底部留出圓鈕的高度（56 + 18 + 間距），最後一顆按鈕才不會被圓鈕蓋住 */
+#main-app {
+    padding-bottom: 5.5rem;
+}
+
+/* A9 / A32：登入頁的重要提示（帳號停用、登入過期、請先登入再打卡） */
+.login-notice {
+    color: #b91c1c;
+    font-weight: 600;
+}
+
+html.dark .login-notice {
+    color: #fca5a5;
+}
+
+/* A10：月曆圖例。色塊直接套用 .day-cell 的狀態 class，顏色永遠和格子一致 */
+.calendar-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.375rem 0.75rem;
+    margin-top: 0.75rem;
+    font-size: 0.75rem;
+    line-height: 1.25rem;
+    color: #4b5563;
+}
+
+html.dark .calendar-legend {
+    color: #d1d5db;
+}
+
+.calendar-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    white-space: nowrap;
+}
+
+.day-cell.calendar-legend-swatch {
+    width: 1.125rem;
+    height: 1.125rem;
+    padding: 0;
+    border-radius: 0.25rem;
+    font-size: 0.625rem;
+    line-height: 1.125rem;
+    cursor: default;
+    pointer-events: none;
+    flex-shrink: 0;
+}
+
+.day-cell.calendar-legend-swatch.has-virtual::after {
+    top: 1px;
+    right: 1px;
+    width: 6px;
+    height: 6px;
 }
 
 /* ======================================= */
@@ -510,6 +567,25 @@ html.dark .makeup-modal-panel {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+}
+
+/* A15：其餘太小的觸控目標一併補到 44px ——
+   異常清單的補打卡／請假、我的申請的修改／刪除、月曆明細的操作鈕、
+   補卡原因快選與模式切換、彈窗右上角的關閉鈕。 */
+#abnormal-list button,
+.my-req-edit-btn,
+.my-req-delete-btn,
+.calendar-action-group button,
+.makeup-reason-btn,
+.makeup-mode-btn,
+#makeup-modal-close,
+#my-req-edit-close {
+    min-height: 44px;
+}
+
+#makeup-modal-close,
+#my-req-edit-close {
+    min-width: 44px;
 }
 
 /* header 的語言 / 主題 / 登出 / 提醒開關（U-L13 重排後仍要維持可點面積）。 */

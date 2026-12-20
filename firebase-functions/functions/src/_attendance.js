@@ -202,6 +202,48 @@ function _dedupeAdjacentSameType(records) {
   return out;
 }
 
+/**
+ * C4：由當日 record 推導日狀態 reason（對應 i18n STATUS_* 與 js/ui.js 顏色 switch）。
+ *
+ * 舊版對假單／補卡各只看「第一筆」，同一天有「被退回」與「重送後核准／待審」兩筆時，
+ * 結果取決於資料順序（退回那筆排前面就整個判錯）。規則：
+ *   1. 已退回（audit='x'）的假單、補卡一律不參與判斷
+ *   2. 假單：已核准 > 待審（請假 > 休假，沿用原順序）
+ *   3. 補卡：只要還有待審的補卡 → 審核中（即使另一邊已核准）
+ *   4. 沒有待審時照「可計工時的卡」（即時卡、虛擬卡、已核准補卡）判缺卡：
+ *      只補上班卡且核准、沒有下班卡 → 仍是缺下班卡
+ *   5. 上下班都齊、且其中有已核准補卡 → 補卡通過；否則正常
+ *
+ * @param {Array} dayRecords 當日 record（summarizeByDay 產生的格式）
+ * @returns {string} STATUS_*
+ */
+function _deriveDayReason(dayRecords) {
+  const recs = dayRecords || [];
+  const isIn = (p) => /上班|IN|in/i.test(p.type || "");
+  const isOut = (p) => /下班|OUT|out/i.test(p.type || "");
+  // 工時／缺卡判斷只採計「已核准」的補打卡（待審、已退回都不算）
+  const countable = recs.filter((p) => p.adjustmentType !== "補打卡" || p.audit === "v");
+  const hasIn = countable.some(isIn);
+  const hasOut = countable.some(isOut);
+
+  const alive = recs.filter((p) => p.audit !== "x"); // 已退回的不參與
+  const isLeave = (p) => p.adjustmentType === "系統請假記錄" || /請假/.test(p.type || "");
+  const isVacation = (p) => /休假/.test(p.type || "");
+  const isAdjust = (p) => p.adjustmentType === "補打卡";
+  const has = (kind, audit) => alive.some((p) => kind(p) && p.audit === audit);
+
+  if (has(isLeave, "v")) return "STATUS_LEAVE_APPROVED";
+  if (has(isLeave, "?")) return "STATUS_LEAVE_PENDING";
+  if (has(isVacation, "v")) return "STATUS_VACATION_APPROVED";
+  if (has(isVacation, "?")) return "STATUS_VACATION_PENDING";
+  if (has(isAdjust, "?")) return "STATUS_REPAIR_PENDING";
+  if (!hasIn && !hasOut) return "STATUS_BOTH_MISSING";
+  if (!hasIn) return "STATUS_PUNCH_IN_MISSING";
+  if (!hasOut) return "STATUS_PUNCH_OUT_MISSING";
+  if (has(isAdjust, "v")) return "STATUS_REPAIR_APPROVED";
+  return "STATUS_PUNCH_NORMAL";
+}
+
 function summarizeByDay(records) {
   const byDay = new Map();
 
@@ -279,23 +321,8 @@ function summarizeByDay(records) {
     const hasIn = countable.some((p) => /上班|IN|in/i.test(p.type));
     const hasOut = countable.some((p) => /下班|OUT|out/i.test(p.type));
 
-    const leaveRecord = day.record.find((p) => p.adjustmentType === "系統請假記錄" || /請假/.test(p.type));
-    const vacationRecord = day.record.find((p) => /休假/.test(p.type));
-    const adjustRecord = day.record.find((p) => p.adjustmentType === "補打卡");
-    const approvedAudit = (r) => r && r.audit === "v";
-    const pendingAudit = (r) => r && r.audit === "?";
-
-    // 判斷順序對應 i18n STATUS_* 與 ui.js 顏色 switch
-    let reason = "STATUS_PUNCH_NORMAL"; // 預設：上下班都正常
-    if (approvedAudit(leaveRecord)) reason = "STATUS_LEAVE_APPROVED";
-    else if (pendingAudit(leaveRecord)) reason = "STATUS_LEAVE_PENDING";
-    else if (approvedAudit(vacationRecord)) reason = "STATUS_VACATION_APPROVED";
-    else if (pendingAudit(vacationRecord)) reason = "STATUS_VACATION_PENDING";
-    else if (approvedAudit(adjustRecord)) reason = "STATUS_REPAIR_APPROVED";
-    else if (pendingAudit(adjustRecord)) reason = "STATUS_REPAIR_PENDING";
-    else if (!hasIn && !hasOut) reason = "STATUS_BOTH_MISSING";
-    else if (!hasIn) reason = "STATUS_PUNCH_IN_MISSING";
-    else if (!hasOut) reason = "STATUS_PUNCH_OUT_MISSING";
+    // C4：日狀態統一由 _deriveDayReason 推導（排除已退回、已核准 > 待審、補卡要上下班都齊）
+    const reason = _deriveDayReason(day.record);
 
     // 簡易工時估算（不扣休息）
     // punchInTime 取「最早」上班、punchOutTime 取「最晚」下班（顯示用欄位不變）
@@ -686,6 +713,7 @@ module.exports = {
   getMonthlyAttendance,
   invalidateMonthlyCacheForDate,
   summarizeByDay,
+  taipeiDayBounds: _taipeiDayBounds,
   detectAbnormal,
   applyEventToMonthly,
   rebuildMonthlyAggregate,

@@ -8,6 +8,7 @@
  * 觸發條件（兩個都成立）：
  *   1. 員工「前天最後一筆打卡」是「上班」（沒打下班就跨日了）
  *   2. 員工「昨天第一筆打卡」是「下班」（承接前一天班次）
+ *   「打卡」只算有效卡：即時打卡、虛擬卡、已核准的補打卡（C5；待審／已退回的補卡與假單不算）
  *
  * 補卡內容：
  *   - 前天 23:59:59  → 下班（虛擬）
@@ -74,6 +75,32 @@ function taipeiDateKey(date) {
   return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, "0")}-${String(t.getUTCDate()).padStart(2, "0")}`;
 }
 
+/**
+ * C5：這筆 attendance 能不能拿來判斷跨日班。
+ * 只採計真正算數的上下班卡：即時打卡、系統虛擬卡、已核准的補打卡。
+ * 待審（'?'）或已退回（'x'）的補打卡、請假／休假單都不算——
+ * 否則一張被退回的「凌晨下班」補卡就會讓系統自動補出兩張已核准的虛擬卡。
+ * （規則與 _attendance.js summarizeByDay 的 countable 相同）
+ */
+function isCountablePunch(rec) {
+  if (!rec || (rec.type !== "上班" && rec.type !== "下班")) return false;
+  return rec.adjustmentType !== "補打卡" || rec.audit === "v";
+}
+
+/**
+ * 是否為跨日班（要補虛擬卡）：前天「最後一張有效卡」是上班，且昨天「第一張有效卡」是下班。
+ * @param {Array<{type:string,_ts:Date|number,adjustmentType?:string,audit?:string}>} dayBeforeRecs
+ * @param {Array} yesterdayRecs
+ */
+function isOvernightShift(dayBeforeRecs, yesterdayRecs) {
+  const valid = (recs) =>
+    (recs || []).filter(isCountablePunch).sort((a, b) => a._ts - b._ts);
+  const before = valid(dayBeforeRecs);
+  const yesterday = valid(yesterdayRecs);
+  if (!before.length || !yesterday.length) return false;
+  return before[before.length - 1].type === "上班" && yesterday[0].type === "下班";
+}
+
 module.exports = onSchedule(
   {
     schedule: "every day 04:00",
@@ -132,17 +159,8 @@ module.exports = onSchedule(
         continue;
       }
 
-      // 各自按時間排序
-      dayBeforeRecs.sort((a, b) => a._ts - b._ts);
-      yesterdayRecs.sort((a, b) => a._ts - b._ts);
-
-      const lastDayBefore = dayBeforeRecs[dayBeforeRecs.length - 1];
-      const firstYesterday = yesterdayRecs[0];
-
-      const cond1 = lastDayBefore?.type === "上班";
-      const cond2 = firstYesterday?.type === "下班";
-
-      if (!(cond1 && cond2)) {
+      // C5：只用有效卡（即時卡、虛擬卡、已核准補卡）判斷，見 isOvernightShift
+      if (!isOvernightShift(dayBeforeRecs, yesterdayRecs)) {
         skippedNotCrossing++;
         continue;
       }
