@@ -1657,11 +1657,12 @@ async function fetchAndRenderReviewRequests() {
         } else {
             // U-M8：MSG_FETCH_REVIEW_FAILED 文案帶 {msg} 佔位，直接接後端原文會露出英文碼
             showNotification(_errText(res, 'MSG_FETCH_REVIEW_NETWORK_ERROR'), "error"); // 來自 core.js
-            emptyEl.style.display = 'block';
+            // R4：失敗不可顯示「太棒了！沒有待審」（會漏審）。沿用月曆的「載入失敗，點此重試」鈕
+            renderCalendarLoadError(listEl, fetchAndRenderReviewRequests);
         }
     } catch (error) {
         showNotification(t("MSG_FETCH_REVIEW_NETWORK_ERROR"), "error");
-        emptyEl.style.display = 'block';
+        renderCalendarLoadError(listEl, fetchAndRenderReviewRequests);
         console.error("Failed to fetch review requests:", error);
     } finally {
         loadingEl.style.display = 'none';

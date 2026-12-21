@@ -16,6 +16,9 @@
 // ===================================
 
 let lastPunchPosition = null;
+// R1：上一次打卡被後端拒絕（例如超出範圍）時設為 true，下一次定位不吃瀏覽器的舊位置。
+// 否則員工照提示「走近再按一次」，5 分鐘內送出的都還是原地的座標。拿到新位置後自動復原。
+let forcePunchRelocate = false;
 const PUNCH_GEOLOCATION_OPTIONS = {
     enableHighAccuracy: true,  // 改為高精確度模式
     timeout: 15000,            // 增加超時時間到15秒
@@ -145,6 +148,7 @@ async function getAccurateLocation(onSuccess, button, retryCount = 0) {
                     accuracy: accuracy,
                     timestamp: Date.now()
                 };
+                forcePunchRelocate = false;
 
                 // 🚀 P5-1 優化：移除精確度檢查，直接使用獲取的位置
                 // 精確度驗證交由後端處理（後端知道公司位置和允許範圍）
@@ -204,7 +208,7 @@ async function getAccurateLocation(onSuccess, button, retryCount = 0) {
                 generalButtonState(button, 'idle');
                 reject(err);
             },
-            PUNCH_GEOLOCATION_OPTIONS
+            forcePunchRelocate ? { ...PUNCH_GEOLOCATION_OPTIONS, maximumAge: 0 } : PUNCH_GEOLOCATION_OPTIONS
         );
     });
 }

@@ -194,14 +194,15 @@ const showNotification = (message, type = 'success') => {
     if (_notificationTimer) { clearTimeout(_notificationTimer); _notificationTimer = null; }
     notificationMessage.textContent = message;
     notification.className = 'notification'; // reset classes
+    // R3：底色用 700 階，白字對比才到 4.5（原本 500 階只有 1.9～3.8，強光下看不清）
     if (type === 'success') {
-        notification.classList.add('bg-green-500', 'text-white');
+        notification.classList.add('bg-green-700', 'text-white');
     } else if (type === 'warning') {
-        notification.classList.add('bg-yellow-500', 'text-white');
+        notification.classList.add('bg-yellow-700', 'text-white');
     } else if (type === 'info') {
-        notification.classList.add('bg-blue-500', 'text-white');
+        notification.classList.add('bg-blue-700', 'text-white');
     } else {
-        notification.classList.add('bg-red-500', 'text-white');
+        notification.classList.add('bg-red-700', 'text-white');
     }
     notification.classList.add('show');
     // 點一下可手動關閉

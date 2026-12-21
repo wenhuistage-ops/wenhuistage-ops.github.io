@@ -46,7 +46,7 @@ function renderCalendarLoadError(grid, onRetry, detail) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className =
-        'calendar-retry-btn px-4 py-2 text-sm font-medium rounded-lg border ' +
+        'calendar-retry-btn px-4 py-3 text-sm font-medium rounded-lg border ' +
         'border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 ' +
         'bg-red-50 dark:bg-red-900/30 hover:bg-red-100 dark:hover:bg-red-900/50 transition';
     // i18n key 尚未加入 i18n/*.json 時 t() 會回 key 本身，退回中文文案

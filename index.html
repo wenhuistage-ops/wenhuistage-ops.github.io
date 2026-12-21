@@ -463,6 +463,16 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                     </h2>
                     <p data-i18n="PUNCH_SECTION_DESCRIPTION" class="text-gray-500 mb-4 dark:text-gray-400">請點擊下方按鈕進行上班或下班打卡。</p>
 
+                    <!-- 今日打卡紀錄（即時回饋）。R2：放在打卡鈕上方，首屏就看得到今天打過沒-->
+                    <div id="today-punches-card" class="mb-4 p-4 rounded-lg bg-gray-50 dark:bg-gray-700">
+                        <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-2 flex items-center">
+                            <i class="fas fa-clipboard-check mr-2 text-indigo-500"></i>
+                            <span data-i18n="TODAY_PUNCHES_TITLE">今日打卡紀錄</span>
+                        </h4>
+                        <ul id="today-punches-list" class="space-y-1 text-sm text-gray-700 dark:text-gray-200"></ul>
+                        <p id="today-punches-empty" class="text-xs text-gray-600 dark:text-gray-300" data-i18n="TODAY_PUNCHES_EMPTY">尚未打卡</p>
+                    </div>
+
                     <!-- U-M5：打卡按鈕原本被 h-64（256px）的地圖擠出手機首屏，一開頁看不到主要動作。
                          改成「按鈕 → 定位狀態文字 → 地圖」，地圖仍在，但一進來就先看到打卡鍵。 -->
                     <div id="punch-actions" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -501,15 +511,6 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                         </div>
                     </div>
 
-                    <!-- 今日打卡紀錄（即時回饋）-->
-                    <div id="today-punches-card" class="mt-4 p-4 rounded-lg bg-gray-50 dark:bg-gray-700">
-                        <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-2 flex items-center">
-                            <i class="fas fa-clipboard-check mr-2 text-indigo-500"></i>
-                            <span data-i18n="TODAY_PUNCHES_TITLE">今日打卡紀錄</span>
-                        </h4>
-                        <ul id="today-punches-list" class="space-y-1 text-sm text-gray-700 dark:text-gray-200"></ul>
-                        <p id="today-punches-empty" class="text-xs text-gray-600 dark:text-gray-300" data-i18n="TODAY_PUNCHES_EMPTY">尚未打卡</p>
-                    </div>
                     <a href="https://lin.ee/9j5mzVH" target="_blank"
                         class="p-4 flex items-center justify-center font-bold text-white rounded-lg shadow-lg transition duration-150 mt-6"
                         style="

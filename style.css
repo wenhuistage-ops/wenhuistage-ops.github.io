@@ -180,7 +180,7 @@ html.dark .btn-secondary:hover {
         box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
         transform: translateX(200%);
         transition: transform 0.5s ease-in-out;
-        /* 預設底色，JS 依類型再加 bg-green/yellow/blue/red-500 覆蓋 */
+        /* 預設底色，JS 依類型再加 bg-green/yellow/blue/red-700 覆蓋 */
         background-color: white;
         color: #374151;
     }

@@ -122,6 +122,11 @@ async function doPunch(type) {
             const msg = withOutOfRangeTip(resCodeText(res), res);
             showNotification(msg, res.ok ? "success" : "error");
             generalButtonState(button, 'idle');
+            if (!res.ok) {
+                // R1：被拒絕就丟掉記住的位置，下一次按一定重新定位（見 geolocation.js）
+                lastPunchPosition = null;
+                forcePunchRelocate = true;
+            }
 
             if (res.ok) {
                 // 記錄成功時間 → 啟動 60 秒冷卻
