@@ -84,12 +84,9 @@ const db = getFirestore(admin.app(), FIRESTORE_DATABASE_ID);
 // ===================================
 // 載入 _attendance.js 的 summarizeByDay
 // ===================================
-// 該 module 會 require _helpers.js 引發 admin.initializeApp() 衝突；
-// 為了不重新實作 summarizeByDay 的去重 / reason / hours 邏輯，這裡直接 inline
-// 一份最小化的 attendance 計算副本。長期可以 refactor 抽到 pure helper。
-//
-// 注意：此處的 summarizeByDay 必須與 functions/src/_attendance.js 保持邏輯一致。
-// 若該檔修改判斷規則，本檔也須同步更新。
+// 直接用上線中的那份計算（以前這裡抄了一份副本，後端改規則後就會算出舊結果）。
+// _helpers.js 有 `if (!admin.apps.length)` 守衛，上面已初始化就不會衝突。
+const { summarizeByDay } = require(path.join(__dirname, "..", "functions", "src", "_attendance.js"));
 
 const TAIPEI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
@@ -107,124 +104,6 @@ function parseMonth(monthStr) {
   return { start, end, year, month };
 }
 
-function _hhmmToMin(s) {
-  const m = String(s || "").match(/^(\d{1,2}):(\d{2})/);
-  if (!m) return null;
-  return Number(m[1]) * 60 + Number(m[2]);
-}
-
-function _dedupeAdjacentSameType(records) {
-  const sorted = [...records].sort((a, b) =>
-    String(a.time).localeCompare(String(b.time))
-  );
-  const out = [];
-  const DEDUP_WINDOW_MIN = 5;
-  for (const r of sorted) {
-    if (out.length === 0) {
-      out.push(r);
-      continue;
-    }
-    const last = out[out.length - 1];
-    if (last.type === r.type) {
-      const lastMin = _hhmmToMin(last.time);
-      const curMin = _hhmmToMin(r.time);
-      if (lastMin != null && curMin != null && curMin - lastMin <= DEDUP_WINDOW_MIN) {
-        continue;
-      }
-    }
-    out.push(r);
-  }
-  return out;
-}
-
-function summarizeByDay(records) {
-  const byDay = new Map();
-
-  records.forEach((r) => {
-    if (!r.date) return;
-    const d = r.date instanceof Date ? r.date : new Date(r.date);
-    if (isNaN(d.getTime())) return;
-    const t = toTaipei(d);
-    const key = `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, "0")}-${String(t.getUTCDate()).padStart(2, "0")}`;
-
-    if (!byDay.has(key)) byDay.set(key, { date: key, record: [] });
-    const day = byDay.get(key);
-
-    const hh = String(t.getUTCHours()).padStart(2, "0");
-    const mm = String(t.getUTCMinutes()).padStart(2, "0");
-
-    const newRecord = {
-      time: `${hh}:${mm}`,
-      type: r.type || "",
-      location: r.locationName || "",
-      note: r.note || "",
-      audit: r.audit || "",
-      adjustmentType: r.adjustmentType || "",
-    };
-
-    const isDup = day.record.some(
-      (p) =>
-        p.time === newRecord.time &&
-        p.type === newRecord.type &&
-        p.location === newRecord.location
-    );
-    if (!isDup) day.record.push(newRecord);
-  });
-
-  const days = [];
-  for (const day of byDay.values()) {
-    day.record = _dedupeAdjacentSameType(day.record);
-
-    const hasIn = day.record.some((p) => /上班|IN|in/i.test(p.type));
-    const hasOut = day.record.some((p) => /下班|OUT|out/i.test(p.type));
-
-    const leaveRecord = day.record.find(
-      (p) => p.adjustmentType === "系統請假記錄" || /請假/.test(p.type)
-    );
-    const vacationRecord = day.record.find((p) => /休假/.test(p.type));
-    const adjustRecord = day.record.find((p) => p.adjustmentType === "補打卡");
-    const approvedAudit = (r) => r && r.audit === "v";
-    const pendingAudit = (r) => r && r.audit === "?";
-
-    let reason = "STATUS_PUNCH_NORMAL";
-    if (approvedAudit(leaveRecord)) reason = "STATUS_LEAVE_APPROVED";
-    else if (pendingAudit(leaveRecord)) reason = "STATUS_LEAVE_PENDING";
-    else if (approvedAudit(vacationRecord)) reason = "STATUS_VACATION_APPROVED";
-    else if (pendingAudit(vacationRecord)) reason = "STATUS_VACATION_PENDING";
-    else if (approvedAudit(adjustRecord)) reason = "STATUS_REPAIR_APPROVED";
-    else if (pendingAudit(adjustRecord)) reason = "STATUS_REPAIR_PENDING";
-    else if (!hasIn && !hasOut) reason = "STATUS_BOTH_MISSING";
-    else if (!hasIn) reason = "STATUS_PUNCH_IN_MISSING";
-    else if (!hasOut) reason = "STATUS_PUNCH_OUT_MISSING";
-
-    let hours = 0;
-    let punchInTime = "";
-    let punchOutTime = "";
-    if (hasIn) punchInTime = day.record.find((p) => /上班|IN|in/i.test(p.type)).time;
-    if (hasOut) {
-      const outRecs = day.record.filter((p) => /下班|OUT|out/i.test(p.type));
-      punchOutTime = outRecs[outRecs.length - 1].time;
-    }
-    if (punchInTime && punchOutTime) {
-      const [inH, inM] = punchInTime.split(":").map(Number);
-      const [outH, outM] = punchOutTime.split(":").map(Number);
-      hours = Math.max(0, (outH * 60 + outM - inH * 60 - inM) / 60);
-    }
-
-    days.push({
-      date: day.date,
-      reason,
-      hours: Number(hours.toFixed(2)),
-      punchInTime,
-      punchOutTime,
-      isHoliday: false,
-      record: day.record,
-    });
-  }
-
-  days.sort((a, b) => a.date.localeCompare(b.date));
-  return days;
-}
 
 // ===================================
 // Backfill 主邏輯
@@ -333,6 +212,18 @@ async function backfillUserMonth(userId, month, stats) {
 
   if (flags.dryRun) {
     stats.wouldWrite += 1;
+    // 列出和現有聚合比，狀態或工時會變的日子（只印日期與狀態碼，不印個資）
+    const existing = (await ref.get()).data();
+    stats.reads += 1;
+    const oldBy = new Map(((existing && existing.dailyStatus) || []).map((d) => [d.date, d]));
+    for (const d of dailyStatus) {
+      const o = oldBy.get(d.date);
+      const was = o ? o.reason : "(無)";
+      if (!o || o.reason !== d.reason || JSON.stringify(o.hours) !== JSON.stringify(d.hours)) {
+        stats.changedDays = (stats.changedDays || 0) + 1;
+        console.log(`    [變] ${d.date} ${was} → ${d.reason}`);
+      }
+    }
     console.log(
       `  [dry] ${month}（讀 ${records.length} docs，會寫入 ${dailyStatus.length} 天 dailyStatus）`
     );
@@ -412,6 +303,7 @@ async function main() {
   );
   console.log(`  reads ≈ ${stats.reads}, writes ≈ ${stats.writes}`);
   if (flags.dryRun) {
+    console.log(`  狀態或工時會改變的日子：${stats.changedDays || 0} 天`);
     console.log("  ⚠️ DRY-RUN：沒有實際寫入。確認數字後拿掉 --dry-run 再跑一次。");
   }
 }
