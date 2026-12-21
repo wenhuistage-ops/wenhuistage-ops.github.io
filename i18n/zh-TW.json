@@ -393,6 +393,7 @@
   "MSG_NETWORK_ERROR_RETRY": "網絡錯誤，請稍後再試",
   "CONFIRM_REPAIR_BOTH": "確定要補打卡嗎？\n上班：{in}\n下班：{out}",
   "CONFIRM_REPAIR_SINGLE": "確定要補打 {type} 卡嗎？\n時間：{datetime}",
+  "CONFIRM_PUNCH_AGAIN": "今天 {time} 已經打過「{type}」卡了。\n確定要再打一次嗎？",
   "CONFIRM_LEAVE_VACATION": "確定要在 {date} 提交「{reason}」的申請嗎？",
   "MSG_APPROVE_ERROR": "批准請求時發生錯誤",
   "MSG_REJECT_ERROR": "拒絕請求時發生錯誤",

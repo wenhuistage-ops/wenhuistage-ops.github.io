@@ -2343,6 +2343,14 @@ function initAdminEvents() {
         syncEmployeeSettingsVisibility();
     });
 
+    // Y1：重新整理 = 清掉後台快取，重抓目前這位員工、這個月的所有卡片（不動未儲存的薪資表單）
+    document.getElementById('admin-refresh-btn')?.addEventListener('click', () => {
+        if (!adminSelectedUserId) return;
+        _refreshAdminAfterMutation();
+        cacheManager.invalidate('reviewRequest');   // 申請紀錄卡有 60 秒快取，一起清
+        renderEmployeeRequestHistory(adminSelectedUserId, '?').catch(console.error);
+    });
+
     // 2. 處理月份切換事件
     adminPrevMonthBtn.addEventListener('click', () => {
         adminCurrentDate.setMonth(adminCurrentDate.getMonth() - 1);

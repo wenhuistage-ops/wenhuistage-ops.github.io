@@ -293,12 +293,15 @@ function showLocationPermissionHelp(opts) {
         'align-items:center', 'justify-content:center', 'padding:16px'
     ].join(';');
 
+    // G4：這個彈窗全是內嵌樣式，吃不到 Tailwind 的 dark:，自己看 html.dark 換色
+    const dark = document.documentElement.classList.contains('dark');
+
     // 卡片
     const card = document.createElement('div');
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-modal', 'true');
     card.style.cssText = [
-        'background:#fff', 'color:#1f2937', 'border-radius:16px',
+        dark ? 'background:#1f2937' : 'background:#fff', dark ? 'color:#f3f4f6' : 'color:#1f2937', 'border-radius:16px',
         'max-width:440px', 'width:100%', 'padding:22px',
         'box-shadow:0 20px 60px rgba(0,0,0,.3)',
         'max-height:90vh', 'overflow:auto', 'font-size:15px', 'line-height:1.6'
@@ -310,7 +313,7 @@ function showLocationPermissionHelp(opts) {
 
     const intro = document.createElement('div');
     intro.textContent = opts.intro || tr_geo('LOCATION_HELP_INTRO', '打卡需要您的位置，但目前定位權限被關閉了。請依下列步驟開啟：');
-    intro.style.cssText = 'color:#4b5563;margin-bottom:14px';
+    intro.style.cssText = `color:${dark ? '#d1d5db' : '#4b5563'};margin-bottom:14px`;
 
     const ol = document.createElement('ol');
     // A8：Tailwind 的 preflight 會把 ol 的編號拿掉，這裡明確指定 decimal 才看得到 1. 2. 3.
@@ -333,7 +336,7 @@ function showLocationPermissionHelp(opts) {
     if (opts.secondary && typeof opts.secondary.onClick === 'function') {
         const secBtn = document.createElement('button');
         secBtn.textContent = opts.secondary.label || tr_geo('LOC_HELP_SECONDARY_DEFAULT', '其他方式');
-        secBtn.style.cssText = 'background:#f3f4f6;color:#374151;border:none;border-radius:12px;padding:11px;min-height:44px;font-weight:600;font-size:14px;cursor:pointer';
+        secBtn.style.cssText = (dark ? 'background:#374151;color:#f3f4f6;' : 'background:#f3f4f6;color:#374151;') + 'border:none;border-radius:12px;padding:11px;min-height:44px;font-weight:600;font-size:14px;cursor:pointer';
         secBtn.onclick = () => { _closeGeoHelp(); opts.secondary.onClick(); };
         btnRow.appendChild(secBtn);
     }
@@ -341,7 +344,7 @@ function showLocationPermissionHelp(opts) {
     const closeBtn = document.createElement('button');
     closeBtn.textContent = tr_geo('LOCATION_HELP_CLOSE', '關閉');
     // A15：觸控目標至少 44px 高
-    closeBtn.style.cssText = 'background:transparent;color:#6b7280;border:none;padding:6px;min-height:44px;font-size:14px;cursor:pointer';
+    closeBtn.style.cssText = `background:transparent;color:${dark ? '#d1d5db' : '#4b5563'};border:none;padding:6px;min-height:44px;font-size:14px;cursor:pointer`;
     closeBtn.onclick = _closeGeoHelp;
     btnRow.appendChild(closeBtn);
 

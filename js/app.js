@@ -633,8 +633,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const LONGPRESS_MS = 800;
     let longPressTimer = null;
 
-    // 初始化隱藏狀態
-    if (localStorage.getItem(HIDE_KEY) === '1') {
+    // G5：隱藏狀態改存 sessionStorage：關掉 app 再開就回來。
+    // 原本存 localStorage 是永久隱藏，手機沒有雙擊，藏了就叫不回來。舊的永久紀錄順手清掉。
+    localStorage.removeItem(HIDE_KEY);
+    if (sessionStorage.getItem(HIDE_KEY) === '1') {
         btn.classList.add('hidden');
     }
 
@@ -648,7 +650,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (longPressTimer) clearTimeout(longPressTimer);
         longPressTimer = setTimeout(() => {
             btn.classList.add('hidden');
-            localStorage.setItem(HIDE_KEY, '1');
+            sessionStorage.setItem(HIDE_KEY, '1');
             longPressTimer = null;
         }, LONGPRESS_MS);
     }
@@ -670,6 +672,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // 雙擊快速顯示並清除儲存的隱藏狀態（方便測試）
     btn.addEventListener('dblclick', () => {
         btn.classList.remove('hidden');
-        localStorage.removeItem(HIDE_KEY);
+        sessionStorage.removeItem(HIDE_KEY);
     });
 });

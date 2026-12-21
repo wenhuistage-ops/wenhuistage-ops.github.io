@@ -73,6 +73,17 @@ async function doPunch(type) {
         );
         return;
     }
+    // Y3：今天已有同一種卡 → 先問一次。下班後誤按上班會變成「缺下班」異常，還要補卡、等審核。
+    // 一天多班的人會多按一下確認，訊息裡有上一筆的時間可以對照。
+    const sameToday = Array.from(document.querySelectorAll('#today-punches-list li'))
+        .filter((li) => li.dataset.punchType === type).pop();
+    if (sameToday) {
+        const again = await showConfirmDialog(
+            tOr('CONFIRM_PUNCH_AGAIN', '今天 {time} 已經打過「{type}」卡了。\n確定要再打一次嗎？',
+                { type: t(type), time: sameToday.dataset.punchTime }),
+            { variant: 'warning' });
+        if (!again) return;
+    }
     _punchInProgress[type] = true;
     // D1：另一顆打卡鈕一起鎖住（畫面上也看得出來不能按）
     const otherButton = (button === punchInBtn) ? punchOutBtn : punchInBtn;

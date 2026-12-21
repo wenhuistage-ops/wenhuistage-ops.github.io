@@ -295,15 +295,15 @@ function renderAbnormalRecords(records) {
             let statusBadge = '';
             if (isPendingRecord) {
                 statusBadge = `
-                    <span class="px-2 py-1 bg-yellow-100 dark:bg-yellow-900 text-yellow-800 dark:text-yellow-200 text-xs rounded-full font-medium"
-                          data-i18n="STATUS_PENDING">
-                        <span aria-hidden="true">⏳</span> ${(typeof t === 'function' ? t('STATUS_PENDING') : '') || '審核中'}
+                    <span class="px-2 py-1 bg-yellow-100 dark:bg-yellow-900 text-yellow-800 dark:text-yellow-200 text-xs rounded-full font-medium">
+                        <span aria-hidden="true">⏳</span>
+                        <span data-i18n="STATUS_PENDING">${(typeof t === 'function' ? t('STATUS_PENDING') : '') || '審核中'}</span>
                     </span>`;
             }
 
             // U-M6：審核中不再用紅字（紅＝出事了＝再送一次），改用琥珀色＝進行中
             const reasonClass = isPendingRecord
-                ? 'text-amber-600 dark:text-amber-400'
+                ? 'text-amber-700 dark:text-amber-400'
                 : 'text-red-600 dark:text-red-400';
 
             // ✅ XSS防護：使用 DOMPurify 淨化 HTML

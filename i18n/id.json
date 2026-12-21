@@ -393,6 +393,7 @@
   "MSG_NETWORK_ERROR_RETRY": "Kesalahan jaringan, coba lagi nanti",
   "CONFIRM_REPAIR_BOTH": "Konfirmasi absen susulan?\nMasuk: {in}\nKeluar: {out}",
   "CONFIRM_REPAIR_SINGLE": "Konfirmasi absen susulan {type}?\nWaktu: {datetime}",
+  "CONFIRM_PUNCH_AGAIN": "Hari ini Anda sudah absen \"{type}\" pukul {time}.\nYakin ingin absen lagi?",
   "CONFIRM_LEAVE_VACATION": "Konfirmasi mengajukan \"{reason}\" pada {date}?",
   "MSG_APPROVE_ERROR": "Kesalahan saat menyetujui permintaan",
   "MSG_REJECT_ERROR": "Kesalahan saat menolak permintaan",

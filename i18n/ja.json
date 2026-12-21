@@ -393,6 +393,7 @@
   "MSG_NETWORK_ERROR_RETRY": "ネットワークエラー、後ほど再試行してください",
   "CONFIRM_REPAIR_BOTH": "修正打刻を行いますか？\n出勤：{in}\n退勤：{out}",
   "CONFIRM_REPAIR_SINGLE": "{type}打刻を修正しますか？\n時刻：{datetime}",
+  "CONFIRM_PUNCH_AGAIN": "本日 {time} にすでに「{type}」を打刻しています。\nもう一度打刻しますか？",
   "CONFIRM_LEAVE_VACATION": "{date} に「{reason}」の申請を提出しますか？",
   "MSG_APPROVE_ERROR": "リクエストの承認中にエラーが発生しました",
   "MSG_REJECT_ERROR": "リクエストの却下中にエラーが発生しました",

@@ -393,6 +393,7 @@
   "MSG_NETWORK_ERROR_RETRY": "Network error, please try again later",
   "CONFIRM_REPAIR_BOTH": "Confirm repair punch?\nIn: {in}\nOut: {out}",
   "CONFIRM_REPAIR_SINGLE": "Confirm repair {type} punch?\nTime: {datetime}",
+  "CONFIRM_PUNCH_AGAIN": "You already punched \"{type}\" at {time} today.\nPunch again?",
   "CONFIRM_LEAVE_VACATION": "Confirm submitting \"{reason}\" application on {date}?",
   "MSG_APPROVE_ERROR": "Error while approving request",
   "MSG_REJECT_ERROR": "Error while rejecting request",

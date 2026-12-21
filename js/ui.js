@@ -1326,7 +1326,9 @@ function generalButtonState(button, state, loadingText = '處理中...') {
         // --- 進入處理中狀態 ---
 
         // 1. 儲存原始文本 (用於恢復)
-        button.dataset.originalText = button.textContent;
+        // Y5：存整組子節點（圖示＋文字 span）。只存文字的話，恢復時圖示會被洗掉。
+        // 已經在處理中就不再存，否則會把「處理中...」當成原本的內容
+        if (!button._originalNodes) button._originalNodes = Array.from(button.childNodes);
 
         // 2. 儲存原始類別 (用於恢復樣式)
         // 這是為了在恢復時移除我們為了禁用而添加的類別
@@ -1354,9 +1356,9 @@ function generalButtonState(button, state, loadingText = '處理中...') {
         button.disabled = false;
 
         // 3. 恢復原始文本
-        if (button.dataset.originalText) {
-            button.textContent = button.dataset.originalText;
-            delete button.dataset.originalText; // 清除儲存，讓它在下一次點擊時再次儲存
+        if (button._originalNodes) {
+            button.replaceChildren(...button._originalNodes);
+            delete button._originalNodes; // 清除儲存，讓它在下一次點擊時再次儲存
         }
     }
 }
@@ -1378,7 +1380,10 @@ function appendTodayPunch(type, when = new Date()) {
     const mm = String(when.getMinutes()).padStart(2, '0');
     const li = document.createElement('li');
     li.className = 'flex items-center justify-between p-2 rounded bg-white dark:bg-gray-800';
-    const typeColor = type === '上班' ? 'text-blue-600 dark:text-blue-400' : 'text-orange-600 dark:text-orange-400';
+    // Y3：記下類型與時間，doPunch 用它判斷「今天是不是已經打過同一種卡」
+    li.dataset.punchType = type;
+    li.dataset.punchTime = `${hh}:${mm}`;
+    const typeColor = type === '上班' ? 'text-blue-600 dark:text-blue-400' : 'text-orange-700 dark:text-orange-400';
     li.innerHTML = `
         <span class="${typeColor} font-semibold">
             <i class="fas fa-${type === '上班' ? 'sign-in-alt' : 'sign-out-alt'} mr-1"></i>
@@ -1402,27 +1407,43 @@ async function renderTodayPunches() {
     const monthKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
     const dateKey = `${monthKey}-${String(today.getDate()).padStart(2, '0')}`;
 
+    // Y2：載入中不可顯示「尚未打卡」（明明打過卻看到尚未打卡，會再打一次）
     list.replaceChildren();
-    if (empty) empty.style.display = 'block';
+    if (empty) empty.style.display = 'none';
+    const loading = document.createElement('li');
+    loading.className = 'text-xs text-gray-600 dark:text-gray-300';
+    loading.setAttribute('data-i18n', 'RECORDS_LOADING');
+    loading.textContent = t('RECORDS_LOADING');
+    list.appendChild(loading);
 
     try {
         const days = await loadMonthDetailData(monthKey);
+        list.replaceChildren();
+        // loadMonthDetailData 失敗也回 []；成功一定會寫進 month 快取，用它分辨「失敗」和「真的沒打」
+        if (!cacheManager.get('month', monthKey)) {
+            renderCalendarLoadError(list, renderTodayPunches);
+            return;
+        }
         const todayRec = (days || []).find(d => d.date === dateKey);
         const records = (todayRec && todayRec.record) || [];
         // 排序按時間
         const sorted = records
             .filter(r => r && r.time)
             .sort((a, b) => String(a.time).localeCompare(String(b.time)));
-        if (sorted.length === 0) return;
-        if (empty) empty.style.display = 'none';
+        if (sorted.length === 0) {
+            if (empty) empty.style.display = 'block';
+            return;
+        }
         sorted.forEach(r => {
             const m = String(r.time).match(/^(\d{1,2}):(\d{2})/);
             const hhmm = m ? `${m[1].padStart(2, '0')}:${m[2]}` : r.time;
             const li = document.createElement('li');
             li.className = 'flex items-center justify-between p-2 rounded bg-white dark:bg-gray-800';
             const isIn = r.type === '上班';
-            const typeColor = isIn ? 'text-blue-600 dark:text-blue-400' : 'text-orange-600 dark:text-orange-400';
-            const audit = r.audit === '?' ? ` <span class="text-xs text-yellow-600">(${t('STATUS_PENDING')})</span>`
+            // Y3：被退回的不算「已打過」
+            if (r.audit !== 'x') { li.dataset.punchType = r.type || ''; li.dataset.punchTime = hhmm; }
+            const typeColor = isIn ? 'text-blue-600 dark:text-blue-400' : 'text-orange-700 dark:text-orange-400';
+            const audit = r.audit === '?' ? ` <span class="text-xs text-yellow-700 dark:text-yellow-300">(${t('STATUS_PENDING')})</span>`
                 : (r.audit === 'x' ? ` <span class="text-xs text-red-600">(${t('STATUS_REJECTED')})</span>` : '');
             li.innerHTML = `
                 <span class="${typeColor} font-semibold">
@@ -1435,6 +1456,7 @@ async function renderTodayPunches() {
         });
     } catch (err) {
         console.warn('renderTodayPunches 失敗：', err);
+        renderCalendarLoadError(list, renderTodayPunches);
     }
 }
 

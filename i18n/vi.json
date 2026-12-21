@@ -393,6 +393,7 @@
   "MSG_NETWORK_ERROR_RETRY": "Lỗi mạng, vui lòng thử lại sau",
   "CONFIRM_REPAIR_BOTH": "Xác nhận bổ sung chấm công?\nVào: {in}\nRa: {out}",
   "CONFIRM_REPAIR_SINGLE": "Xác nhận bổ sung chấm công {type}?\nThời gian: {datetime}",
+  "CONFIRM_PUNCH_AGAIN": "Hôm nay bạn đã chấm công \"{type}\" lúc {time}.\nBạn có chắc muốn chấm lại không?",
   "CONFIRM_LEAVE_VACATION": "Xác nhận nộp đơn \"{reason}\" vào ngày {date}?",
   "MSG_APPROVE_ERROR": "Lỗi khi duyệt yêu cầu",
   "MSG_REJECT_ERROR": "Lỗi khi từ chối yêu cầu",

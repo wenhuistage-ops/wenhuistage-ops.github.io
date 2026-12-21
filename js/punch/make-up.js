@@ -478,7 +478,7 @@ function _leaveProofSectionHtml() {
                 </button>
             </div>
             <img id="leaveProofPreview" alt="proof" class="hidden mt-2 max-h-40 rounded border border-gray-200 dark:border-gray-700">
-            <p class="text-xs text-gray-400 dark:text-gray-500 mt-1" data-i18n="LEAVE_PROOF_HINT">${tt('LEAVE_PROOF_HINT', '建議拍攝診斷證明或就醫單據，上傳後會壓縮')}</p>
+            <p class="text-xs text-gray-600 dark:text-gray-400 mt-1" data-i18n="LEAVE_PROOF_HINT">${tt('LEAVE_PROOF_HINT', '建議拍攝診斷證明或就醫單據，上傳後會壓縮')}</p>
         </div>`;
 }
 
