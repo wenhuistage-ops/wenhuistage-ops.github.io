@@ -597,7 +597,9 @@ function payrollDeductionUnits(day, range = {}) {
  * @param {Array}  fullDays  fillMonthDays 的結果（整月每日，含 laborStats）
  * @param {{year:number, todayKey?:string, joinKey?:string, resignKey?:string}} opts
  *        year = 薪資所屬年度（決定勞保費率與分級表）
- * @returns {Object} 各項金額；grossTotal = 應發、totalDed = 應扣合計、netPay = 實領
+ * @returns {Object} 各項金額；grossTotal = 應發、totalDed = 應扣合計、netPay = 實領；
+ *          notEmployedMonth = 整個月都不在職（本薪與固定扣款皆 0）；
+ *          notEmployedWorkdays = 不在職的平日天數（月中到職 / 離職的本薪**沒有**折算，僅供提醒）
  */
 function calcMonthlyPayroll(employee, sum, fullDays, opts = {}) {
     const emp = employee || {};
@@ -633,19 +635,30 @@ function calcMonthlyPayroll(employee, sum, fullDays, opts = {}) {
     const regularBasePay = (s.regular_base || 0) * hourlyRate;
     const regularCompPay = (s.regular_comp || 0) * hourlyRate;
     const publicBasePay = (s.public_base || 0) * hourlyRate;
+    // E2：整個月都不在職（該月最後一天早於到職日，或該月第一天晚於離職日）
+    //   → 月薪制本薪 0；勞健保 / 勞退 / 住宿費等「在職才有」的固定扣款也不扣。
+    //   月中到職 / 離職不在這裡折算（算法待定），只回 notEmployedWorkdays 供提醒。
+    const dayKeys = (fullDays || []).map((day) => String((day && day.date) || '')).filter(Boolean).sort();
+    const firstKey = dayKeys[0] || '';
+    const lastKey = dayKeys[dayKeys.length - 1] || '';
+    const notEmployedMonth = !!(firstKey && (
+        (opts.joinKey && lastKey < opts.joinKey) || (opts.resignKey && firstKey > opts.resignKey)));
     // 應發本薪（月薪制：固定月薪；時薪制：normal 段 × 時薪）
-    const basePay = salaryType === 'monthly' ? monthlySalary : Math.round((s.normal || 0) * hourlyRate);
+    const basePay = salaryType === 'monthly'
+        ? (notEmployedMonth ? 0 : monthlySalary)
+        : Math.round((s.normal || 0) * hourlyRate);
     const grossTotal = Math.round(basePay + regularBasePay + regularCompPay + publicBasePay + otTotal);
 
     // 扣繳：customInsuredSalary > 0 時覆寫分級表；分級表與費率依「薪資所屬年度」
     const customInsured = Number(emp.customInsuredSalary || 0);
-    const insuredSalary = customInsured > 0 ? customInsured : insuredSalaryForGrade(emp.laborInsuranceGrade, year);
+    const insuredSalary = notEmployedMonth ? 0
+        : (customInsured > 0 ? customInsured : insuredSalaryForGrade(emp.laborInsuranceGrade, year));
     const pensionRate = emp.hasLaborPension !== false ? Number(emp.laborPensionRate || 0) : 0;
     const nationality = emp.nationality === 'foreign' ? 'foreign' : 'taiwanese';
     const ded = insuredSalary > 0
         ? calcEmployeeDeductions(insuredSalary, pensionRate, { nationality, year })
         : { labor: 0, health: 0, pension: 0, total: 0 };
-    const housingDed = Math.max(0, Number(emp.housingExpense || 0));
+    const housingDed = notEmployedMonth ? 0 : Math.max(0, Number(emp.housingExpense || 0));
     const incomeTaxRate = Math.max(0, Math.min(30, Number(emp.incomeTaxRate || 0)));
 
     // 缺勤 / 請假倒扣（僅月薪制；日薪 = 月薪 ÷ 30）
@@ -671,7 +684,7 @@ function calcMonthlyPayroll(employee, sum, fullDays, opts = {}) {
         salaryType, monthlySalary, hourlyRate, otRates, pay, otTotal,
         regularDays, publicDays, regularBasePay, regularCompPay, publicBasePay,
         basePay, grossTotal, insuredSalary, pensionRate, ded, housingDed, incomeTaxRate,
-        absenceDeductDays, absenceDed, notEmployedWorkdays,
+        absenceDeductDays, absenceDed, notEmployedWorkdays, notEmployedMonth,
         taxableIncome, incomeTaxDed, totalDed, netPay,
     };
 }

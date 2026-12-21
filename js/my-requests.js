@@ -141,7 +141,7 @@
         list.innerHTML = '';
         if (items.length === 0) {
             if (empty) {
-                empty.textContent = tt('MY_REQUESTS_EMPTY', '目前沒有符合條件的補卡申請。');
+                empty.textContent = tt('MY_REQUESTS_EMPTY', '目前沒有符合條件的申請。');
                 empty.style.display = 'block';
             }
             return;
@@ -181,6 +181,15 @@
                     noteInfo.note ? escapeHtml(tt('RECORD_NOTE_PREFIX', '備註：') + noteInfo.note) : '',
                 ].filter(Boolean).join('<br>')}</p>`
                 : '';
+            // D11：假單的時間是系統填的 08:00，沒有意義 → 只顯示日期，標籤也換成「請假日期」
+            const targetLabel = isLeave
+                ? tt('MY_REQUESTS_LEAVE_DATE', '請假日期：')
+                : tt('MY_REQUESTS_TARGET_TIME', '目標時間：');
+            const targetText = isLeave ? (r.date || String(targetTime).slice(0, 10)) : targetTime;
+            // D20：有附證明照片的假單加一個小標記
+            const proofBadge = (isLeave && r.hasProof)
+                ? `<span class="px-2 py-0.5 text-xs font-medium rounded-full bg-sky-100 dark:bg-sky-900/60 text-sky-800 dark:text-sky-100">📎 ${escapeHtml(tt('BADGE_PROOF_ATTACHED', '已附證明'))}</span>`
+                : '';
             const rejectReasonHtml = (audit === 'x' && r.rejectReason)
                 ? `<p class="text-xs text-red-600 dark:text-red-300 mt-1">${tt('MY_REQUESTS_REJECT_REASON', '退回原因：')}${escapeHtml(r.rejectReason)}</p>`
                 : '';
@@ -189,13 +198,14 @@
             const html = `
                 <div class="flex items-start justify-between gap-3">
                     <div class="flex-1 min-w-0">
-                        <div class="flex items-center gap-2 mb-1">
+                        <div class="flex flex-wrap items-center gap-2 mb-1">
                             <span class="text-base font-bold text-gray-800 dark:text-white">${escapeHtml(titleText)}</span>
                             ${statusInfo}
+                            ${proofBadge}
                         </div>
                         <p class="text-sm text-gray-700 dark:text-gray-200">
-                            <span class="text-gray-500 dark:text-gray-400">${tt('MY_REQUESTS_TARGET_TIME', '目標時間：')}</span>
-                            ${targetTime}
+                            <span class="text-gray-500 dark:text-gray-400">${escapeHtml(targetLabel)}</span>
+                            ${escapeHtml(targetText)}
                         </p>
                         <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
                             ${tt('MY_REQUESTS_APPLY_TIME', '申請時間：')}${appTime}
@@ -385,7 +395,7 @@
         const isLeave = item.kind === 'leave' || item.type === '請假' || item.type === '休假';
         // 假單只有日期有意義（時間是系統填的），補卡才顯示到分鐘
         const confirmMsg = (isLeave
-            ? tt('MY_REQUESTS_DELETE_LEAVE_CONFIRM', '確定要取消這筆請假申請？此操作無法復原。') +
+            ? tt('MY_REQUESTS_DELETE_LEAVE_CONFIRM', '確定要刪除這筆請假申請嗎？') +
                 `\n\n${typeLabel(item.type)}${item.remark ? '：' + leaveKindText(item.remark) : ''} @ ${item.date || String(item.targetTime || '').slice(0, 10)}`
             : tt('MY_REQUESTS_DELETE_CONFIRM', '確定要刪除這筆補卡申請？此操作無法復原。') +
                 `\n\n${typeLabel(item.type)} @ ${item.targetTime || ''}`);

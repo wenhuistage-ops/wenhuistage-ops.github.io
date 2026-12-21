@@ -153,7 +153,7 @@ async function ensureLogin() {
 
                     resolve({ isLoggedIn: true, isAdmin: isAdmin }); // 🌟 回傳狀態
                 } else {
-                    const errorMsg = t(res.code || "UNKNOWN_ERROR");
+                    const errorMsg = resCodeText(res);
                     showNotification(`❌ ${errorMsg}`, "error");
                     // A9：帳號停用要把原因留在畫面上，「請重新登入」只會讓人一直重登
                     document.getElementById("status").textContent =
@@ -405,7 +405,7 @@ function bindEvents() {
                 showNotification(tOr('REMINDER_MSG_UPDATED', '提醒設定已更新'), 'success');
             } else {
                 cb.checked = !value; // rollback
-                showNotification(t(res?.code || 'UNKNOWN_ERROR'), 'error');
+                showNotification(resCodeText(res), 'error');
             }
         } catch (err) {
             console.error('punchReminder 切換失敗：', err);

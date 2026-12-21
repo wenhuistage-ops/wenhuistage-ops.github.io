@@ -295,6 +295,7 @@
         audit: r.audit || '',
         adjustmentType: r.adjustmentType || '',
         createdByAdmin: r.createdByAdmin || '',
+        hasProof: !!(r.hasProof || r.proofPhoto),
       };
       var dup = day.record.find(function (p) {
         return p.time === rec.time && p.type === rec.type && p.location === rec.location;

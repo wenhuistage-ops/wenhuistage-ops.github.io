@@ -276,7 +276,10 @@ function showLocationPermissionHelp(opts) {
         ? tr_geo('LOC_HELP_APP_STANDALONE', '「文輝考勤」')
         : tr_geo('LOC_HELP_APP_SAFARI', '「Safari 網站」');
     const platform = isIOS ? 'ios' : (isAndroid ? 'android' : 'desktop');
-    const steps = GEO_HELP_STEPS[platform].map(([key, zh]) => tr_geo(key, zh, { app: appName }));
+    // D16：呼叫端可換掉標題／說明／步驟（定位逾時、訊號不足時共用這個彈窗，不列開權限步驟）
+    const steps = Array.isArray(opts.steps)
+        ? opts.steps
+        : GEO_HELP_STEPS[platform].map(([key, zh]) => tr_geo(key, zh, { app: appName }));
 
     // 遮罩
     const overlay = document.createElement('div');
@@ -298,11 +301,11 @@ function showLocationPermissionHelp(opts) {
     ].join(';');
 
     const title = document.createElement('div');
-    title.textContent = tr_geo('LOCATION_HELP_TITLE', '需要開啟定位權限');
+    title.textContent = opts.title || tr_geo('LOCATION_HELP_TITLE', '需要開啟定位權限');
     title.style.cssText = 'font-size:18px;font-weight:800;margin-bottom:6px';
 
     const intro = document.createElement('div');
-    intro.textContent = tr_geo('LOCATION_HELP_INTRO', '打卡需要您的位置，但目前定位權限被關閉了。請依下列步驟開啟：');
+    intro.textContent = opts.intro || tr_geo('LOCATION_HELP_INTRO', '打卡需要您的位置，但目前定位權限被關閉了。請依下列步驟開啟：');
     intro.style.cssText = 'color:#4b5563;margin-bottom:14px';
 
     const ol = document.createElement('ol');
@@ -340,7 +343,7 @@ function showLocationPermissionHelp(opts) {
 
     card.appendChild(title);
     card.appendChild(intro);
-    card.appendChild(ol);
+    if (steps.length) card.appendChild(ol);
     card.appendChild(btnRow);
     overlay.appendChild(card);
     // 點遮罩空白處關閉

@@ -152,8 +152,10 @@ function getHolidayName(dateKey) {
  *   若用「caption 有值就 public」（舊邏輯），4/4 出勤 12h 會少算約 9.34
  *   等價時數的加班費，雇主可能被勞檢罰款。
  *
- * ⚠️ 補班週六（caption='', isHoliday=false, dow=6）：
- *   政府 2025 下半年起改「補假不補班」→ 2026 全年無補班日 → 暫不處理
+ * 補班日（D8）：來源資料逐日都有 isHoliday；落在週六／週日卻標 isHoliday=false
+ *   就是政府公告的「補行上班日」→ 視為一般工作日（沒打卡要列異常、不算休息日加班）。
+ *   假日表還沒載到（查不到該日）時無從判斷，維持用星期幾。
+ *   （政府 2025 下半年起改「補假不補班」，2026 全年沒有補班日，這條主要是防未來恢復。）
  */
 function getDayKind(dateKey) {
     const name = getHolidayName(dateKey);
@@ -161,6 +163,15 @@ function getDayKind(dateKey) {
     const [y, m, d] = String(dateKey).split('-').map(Number);
     if (!y || !m || !d) return { kind: 'workday', name: '', color: 'gray' };
     const dow = new Date(y, m - 1, d).getDay();
+
+    // 0. 補班日：週末但來源明確標示「不是假日」→ 工作日
+    if (dow === 0 || dow === 6) {
+        const yearIdx = _index[y];
+        const rec = yearIdx && yearIdx[dateKey];
+        if (rec && rec.isHoliday === false) {
+            return { kind: 'workday', name, color: 'gray' };
+        }
+    }
 
     // 1. 補假日：取代被補假的國定假日 → public
     //    判斷：caption 包含「補假」字樣（容錯：可能寫「補假」「補假（兒童節）」等）

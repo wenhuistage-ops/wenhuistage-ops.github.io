@@ -57,7 +57,8 @@ async function doPunch(type) {
     if (!button) return;
 
     // 防重入：上一次打卡還在 API call 中
-    if (_punchInProgress[type]) {
+    // D1：任何一顆在處理中，兩顆都擋（上班處理中按下班，會在同一分鐘打出兩筆）
+    if (_punchInProgress['上班'] || _punchInProgress['下班']) {
         showNotification(t('MSG_PUNCH_IN_PROGRESS') || '正在打卡中，請稍候...', 'warning');
         return;
     }
@@ -73,12 +74,17 @@ async function doPunch(type) {
         return;
     }
     _punchInProgress[type] = true;
-    // 兜底：30 秒後強制解 flag，避免邏輯 bug 卡住按鈕
-    const _progressTimeout = setTimeout(() => {
+    // D1：另一顆打卡鈕一起鎖住（畫面上也看得出來不能按）
+    const otherButton = (button === punchInBtn) ? punchOutBtn : punchInBtn;
+    _setPunchButtonLocked(otherButton, true);
+    // 包成函式確保結束時清 timeout、解開另一顆
+    const _clearProgress = () => {
         _punchInProgress[type] = false;
-    }, 30 * 1000);
-    // 包成 Promise 確保結束時清 timeout
-    const _clearProgress = () => { _punchInProgress[type] = false; clearTimeout(_progressTimeout); };
+        clearTimeout(_progressTimeout);
+        _setPunchButtonLocked(otherButton, false);
+    };
+    // 兜底：30 秒後強制解 flag，避免邏輯 bug 卡住按鈕
+    const _progressTimeout = setTimeout(_clearProgress, 30 * 1000);
 
     // 🚀 P5-1 性能計時：記錄打卡開始時間
     const punchStartTime = performance.now();
@@ -113,10 +119,7 @@ async function doPunch(type) {
 
             // U-H2：「超出範圍」只講失敗、沒講下一步。補一句可執行建議
             // （後端 ERR_OUT_OF_RANGE_WITH_DISTANCE 會帶 params.location）。
-            const msg = withOutOfRangeTip(
-                t(res.code || "UNKNOWN_ERROR", res.params || {}),
-                res
-            );
+            const msg = withOutOfRangeTip(resCodeText(res), res);
             showNotification(msg, res.ok ? "success" : "error");
             generalButtonState(button, 'idle');
 
@@ -190,7 +193,24 @@ async function doPunch(type) {
         // getAccurateLocation 內部已顯示錯誤並將按鈕重置為 idle，這裡只需解除進行中 flag
         console.warn('打卡定位失敗:', err);
         _clearProgress();
+        // D16：逾時／訊號不足（code 2、3）只有一行提示，員工沒有下一步。
+        // 比照定位被拒：給「重新嘗試」與「改用今日補卡」（管理員是手動打卡）。
+        if (err && (err.code === 2 || err.code === 3)) {
+            await handleLocationPermissionDenied(button, type, {
+                title: tOr(typeof geolocationErrorKey === 'function' ? geolocationErrorKey(err) : '', '無法取得定位'),
+                intro: tOr('GPS_TIP_OPEN_SKY', '請走到窗邊或空曠處，再按一次打卡。'),
+                steps: [],
+            });
+        }
     }
+}
+
+/** D1：鎖住／解開一顆打卡鈕（另一顆正在處理中時用；不動按鈕文字） */
+function _setPunchButtonLocked(btn, locked) {
+    if (!btn) return;
+    btn.disabled = !!locked;
+    btn.classList.toggle('opacity-50', !!locked);
+    btn.classList.toggle('cursor-not-allowed', !!locked);
 }
 
 // ===================================
@@ -207,7 +227,8 @@ function _refreshAbnormalAfterPunch() {
 }
 
 // 處理地理位置權限被拒絕的情況
-async function handleLocationPermissionDenied(button, type) {
+// helpOpts（D16）：定位逾時／訊號不足時共用同一個彈窗，只換標題與說明、不列開權限步驟
+async function handleLocationPermissionDenied(button, type, helpOpts) {
     generalButtonState(button, 'idle');
 
     // 友善引導：跳出平台對應的「如何開啟定位」步驟 + 「重新嘗試」。
@@ -231,6 +252,7 @@ async function handleLocationPermissionDenied(button, type) {
             };
         }
         showLocationPermissionHelp({
+            ...(helpOpts || {}),
             onRetry: () => {
                 geolocationPermissionStatus = null; // 清權限快取再試
                 if (typeof type === 'string') doPunch(type);
@@ -266,6 +288,14 @@ async function submitPunchWithoutLocation(button) {
         // 獲取打卡類型
         const punchType = button === punchInBtn ? '上班' : '下班';
 
+        // D17：沒有定位就直接寫入打卡，先確認一次（避免誤觸）
+        const confirmed = await showConfirmDialog(tOr('CONFIRM_PUNCH_WITHOUT_LOCATION',
+            '確定要不經定位，直接打「{type}」卡嗎？', { type: t(punchType) }));
+        if (!confirmed) {
+            generalButtonState(button, 'idle');
+            return;
+        }
+
         // 提交無定位打卡
         const res = await callApifetch({
             action: 'punchWithoutLocation',
@@ -274,7 +304,7 @@ async function submitPunchWithoutLocation(button) {
             note: '管理員手動授權 - 無GPS定位 | ' + (typeof deviceTag === 'function' ? deviceTag() : '')
         });
 
-        const msg = t(res.code || "UNKNOWN_ERROR", res.params || {});
+        const msg = resCodeText(res);
         showNotification(msg, res.ok ? "success" : "error");
         generalButtonState(button, 'idle');
 

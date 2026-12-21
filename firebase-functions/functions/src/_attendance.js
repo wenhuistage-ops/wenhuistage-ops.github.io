@@ -278,6 +278,8 @@ function summarizeByDay(records) {
       // 2026-05-15：admin 代員工補卡會寫 createdByAdmin = adminUserId
       // 帶出來讓前端 badge 區分「員工補卡」vs「Admin 代補」
       createdByAdmin: r.createdByAdmin || "",
+      // D20：只帶「有沒有附證明」，照片本身不進聚合 doc（太大）
+      hasProof: !!(r.hasProof || r.proofPhoto),
     };
 
     // 去重：同一天若已有 type + time + location 相同的記錄

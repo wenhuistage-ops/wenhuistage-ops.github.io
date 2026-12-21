@@ -15,10 +15,10 @@
  *   mode             — 'normal' | 'overtime' | 'rest' | 'total'
  *                      | 'plain_ot' | 'rest_total' | 'public_total' | 'regular_total'
  *
- * 模式換算（標準工時 8 小時）：
- *   total          = hours
- *   normal         = min(hours, 8)
- *   overtime       = max(hours - 8, 0)
+ * 模式換算（標準工時 8 小時；E6：一律用已扣休息的淨工時 net，與當日卡片一致）：
+ *   total          = net
+ *   normal         = min(net, 8)
+ *   overtime       = max(net - 8, 0)
  *   rest           = punchOutTime - punchInTime - hours （以分鐘為單位估算，缺值回 0）
  *
  * Phase L6：勞基法分段（依賴 enriched dailyStatus 的 laborStats，由 admin.js
@@ -97,8 +97,9 @@ function _hoursForMode(rec, mode) {
     // 實際時數），唯一例外是 'equivalent' mode 顯示「等價工時」（依倍率折算，
     // 用於工資計算對應的時數）並在 tip 明確標示。
     switch (mode) {
-        case 'overtime': return Math.max(0, h - STANDARD_HOURS);
-        case 'normal':   return Math.min(h, STANDARD_HOURS);
+        // E6：標題寫「實際工時（已扣休息）」→ 總 / 正常 / 加班都用淨工時（原本用 hours 沒扣休息）
+        case 'overtime': return Math.max(0, net - STANDARD_HOURS);
+        case 'normal':   return Math.min(net, STANDARD_HOURS);
         case 'rest':     return _restHours(rec);
         // 平日加班：當日淨工時逾 8h 部分（實際時數，等同 ot1 + ot2）
         case 'plain_ot':
@@ -114,7 +115,7 @@ function _hoursForMode(rec, mode) {
         case 'equivalent':
             return s ? Number(s.equivalentHours || 0) : net;
         case 'total':
-        default:         return h;
+        default:         return net;
     }
 }
 
@@ -209,10 +210,13 @@ function renderWeeklyChart(container, records, selectedDateKey, mode = 'total') 
     const currentMode = allModes.find((m) => m.id === mode) || allModes[0];
     const isEquiv = currentMode.id === 'equivalent';
 
+    // 月曆頁與管理員頁各有一張圖 → id 依容器區分，避免重複 id
+    const selectId = `${container.id || 'weekly-chart'}-mode-select`;
     const buildOption = (m) => `<option value="${m.id}"${m.id === mode ? ' selected' : ''}>${tt(m.key)}</option>`;
     const tabsHtml = `
         <div class="flex items-center gap-2 flex-wrap">
-            <select class="weekly-chart-mode-select px-2 py-1 text-xs font-semibold rounded-md
+            <label for="${selectId}" class="sr-only" data-i18n="ADMIN_CHART_MODE_LABEL">${tt('ADMIN_CHART_MODE_LABEL')}</label>
+            <select id="${selectId}" class="weekly-chart-mode-select min-h-11 px-2 py-1 text-xs font-semibold rounded-md
                           border border-gray-300 dark:border-gray-600
                           bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-200
                           focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -226,7 +230,7 @@ function renderWeeklyChart(container, records, selectedDateKey, mode = 'total') 
                     ${EQUIV_MODES.map(buildOption).join('')}
                 </optgroup>
             </select>
-            <span class="text-[11px] weekly-chart-mode-tip ${isEquiv ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-gray-500 dark:text-gray-400'}">
+            <span class="text-[11px] weekly-chart-mode-tip ${isEquiv ? 'text-amber-700 dark:text-amber-300 font-semibold' : 'text-gray-600 dark:text-gray-300'}">
                 ${isEquiv ? '⚠️ ' : ''}${tt(currentMode.tipKey)}
             </span>
         </div>
@@ -242,8 +246,8 @@ function renderWeeklyChart(container, records, selectedDateKey, mode = 'total') 
         const valLabel = showVal ? `${v.hours.toFixed(1)}h` : (v.hasData ? '0' : '–');
         const dayNum = Number(v.date.slice(-2));
         const barColor = isSel ? '#6366f1' : 'rgba(156, 163, 175, 0.5)';
-        const valColor = isSel ? '#6366f1' : '#9ca3af';
-        const dayColor = isSel ? '#6366f1' : '#9ca3af';
+        // E7：文字顏色改用 class（淺 / 深色各自 ≥ 4.5:1）；原本 #9ca3af 在白底只有 2.54
+        const txtCls = isSel ? 'text-indigo-700 dark:text-indigo-300' : 'text-gray-600 dark:text-gray-300';
         const dayWeight = isSel ? '700' : '400';
         // value label 跟著 bar 頂端走（用 absolute + bottom 計算位置）
         // 為了讓 0h 也看得見，給最小 2% 高度的 ghost bar
@@ -252,11 +256,11 @@ function renderWeeklyChart(container, records, selectedDateKey, mode = 'total') 
         <div class="weekly-chart-col" data-date="${v.date}"
              style="display:flex;flex-direction:column;align-items:center;justify-content:flex-end;width:100%;">
             <div class="weekly-chart-bar-wrap" style="position:relative;width:70%;max-width:28px;height:160px;">
-                <div style="position:absolute;left:0;right:0;text-align:center;font-size:11px;font-weight:600;color:${valColor};bottom:calc(${visibleHeight}% + 4px);white-space:nowrap;">${valLabel}</div>
+                <div class="${txtCls}" style="position:absolute;left:0;right:0;text-align:center;font-size:11px;font-weight:600;bottom:calc(${visibleHeight}% + 4px);white-space:nowrap;">${valLabel}</div>
                 <div style="position:absolute;bottom:0;left:0;right:0;border-top-left-radius:6px;border-top-right-radius:6px;background:${barColor};height:${visibleHeight}%;transition:height .3s ease;${isSel ? 'box-shadow:0 4px 12px rgba(99,102,241,0.35);' : ''}"></div>
             </div>
-            <div style="font-size:11px;margin-top:6px;font-weight:${dayWeight};color:${dayColor};">${dayLabel}</div>
-            <div style="font-size:11px;font-weight:${dayWeight};color:${dayColor};">${dayNum}</div>
+            <div class="${txtCls}" style="font-size:11px;margin-top:6px;font-weight:${dayWeight};">${dayLabel}</div>
+            <div class="${txtCls}" style="font-size:11px;font-weight:${dayWeight};">${dayNum}</div>
         </div>`;
     }).join('');
 
@@ -268,9 +272,9 @@ function renderWeeklyChart(container, records, selectedDateKey, mode = 'total') 
         <div class="flex items-baseline justify-between mb-3">
             <h3 class="text-base font-bold text-gray-800 dark:text-white">
                 <span data-i18n="WEEKLY_CHART_TITLE">${tt('WEEKLY_CHART_TITLE')}</span>
-                <span class="text-xs font-normal text-gray-500 dark:text-gray-400 ml-1">(${unit})</span>
+                <span class="text-xs font-normal text-gray-600 dark:text-gray-300 ml-1">(${unit})</span>
             </h3>
-            <span class="text-xs text-gray-500 dark:text-gray-400">${periodLabel}</span>
+            <span class="text-xs text-gray-600 dark:text-gray-300">${periodLabel}</span>
         </div>
         <div class="flex flex-wrap gap-1 mb-3">${tabsHtml}</div>
         <div class="weekly-chart-grid grid grid-cols-7 gap-1 sm:gap-2 items-end">${barsHtml}</div>

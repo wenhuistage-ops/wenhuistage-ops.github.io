@@ -773,6 +773,48 @@ describe('fillMonthDays / payrollDeductionUnits / calcMonthlyPayroll', () => {
     const left = calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2027-01-01', resignKey: '2026-12-10' });
     expect(left.absenceDeductDays).toBe(8);
     expect(left.notEmployedWorkdays).toBe(15);
+    // 月中到職 / 離職：本薪不自動折算（算法待使用者決定），也不算「整月不在職」
+    expect(joined.notEmployedMonth).toBe(false);
+    expect(joined.basePay).toBe(36000);
+    expect(left.notEmployedMonth).toBe(false);
+    expect(left.basePay).toBe(36000);
+  });
+
+  test('E2 整個月都不在職（離職後 / 到職前）：月薪本薪 0、固定扣款 0、不算曠職', () => {
+    const full = { ...emp, laborInsuranceGrade: 10, laborPensionRate: 6, housingExpense: 3000 };
+    // 對照組：在職的月份有本薪也有勞健保 / 住宿扣款
+    const working = calcMonthlyPayroll(full, sum, days, { year: 2026, todayKey: '2026-12-01' });
+    expect(working.basePay).toBe(36000);
+    expect(working.ded.total).toBeGreaterThan(0);
+    expect(working.housingDed).toBe(3000);
+
+    // 11/21 離職，看 12 月
+    const left = calcMonthlyPayroll(full, sum, days, { year: 2026, todayKey: '2027-01-01', resignKey: '2026-11-21' });
+    expect(left.notEmployedMonth).toBe(true);
+    expect(left.basePay).toBe(0);
+    expect(left.grossTotal).toBe(0);
+    expect(left.ded.total).toBe(0);
+    expect(left.housingDed).toBe(0);
+    expect(left.absenceDeductDays).toBe(0);
+    expect(left.totalDed).toBe(0);
+    expect(left.netPay).toBe(0);
+    expect(left.notEmployedWorkdays).toBe(23);
+
+    // 隔年 1/5 才到職，看 12 月
+    const notYet = calcMonthlyPayroll(full, sum, days, { year: 2026, todayKey: '2027-01-10', joinKey: '2027-01-05' });
+    expect(notYet.notEmployedMonth).toBe(true);
+    expect(notYet.netPay).toBe(0);
+  });
+
+  test('E2 邊界：離職日是該月 1 號、到職日是該月最後一天 → 仍算在職月（不歸零）', () => {
+    const a = calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2027-01-01', resignKey: '2026-12-01' });
+    expect(a.notEmployedMonth).toBe(false);
+    expect(a.basePay).toBe(36000);
+    const b = calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2027-01-01', joinKey: '2026-12-31' });
+    expect(b.notEmployedMonth).toBe(false);
+    expect(b.basePay).toBe(36000);
+    // 沒有到職 / 離職日（舊資料）→ 不設界線
+    expect(calcMonthlyPayroll(emp, sum, days, { year: 2026, todayKey: '2026-12-01' }).notEmployedMonth).toBe(false);
   });
 });
 

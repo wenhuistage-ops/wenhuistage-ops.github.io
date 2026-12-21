@@ -82,6 +82,13 @@ async function renderCalendar(date, isrefresh = false) {
         monthTitle.textContent = t("MONTH_YEAR_TEMPLATE", { year: year, month: month + 1 });
     }
 
+    // D13：當日明細若是別的月份的，換月時收起來（不然上個月的明細會留在這個月下面）
+    const dailyCard = document.getElementById('daily-records-card');
+    if (dailyCard && dailyCard.dataset.date && !String(dailyCard.dataset.date).startsWith(monthkey)) {
+        dailyCard.style.display = 'none';
+        delete dailyCard.dataset.date;
+    }
+
     // 本次請求的序號；回應處理前先確認自己還是最新的那一個
     const mySeq = ++_calendarRequestSeq;
     const isStale = () => mySeq !== _calendarRequestSeq;
@@ -99,8 +106,12 @@ async function renderCalendar(date, isrefresh = false) {
         // 如果沒有，才發送 API 請求
         // 清空日曆，顯示載入狀態，並確保置中
         // ✅ XSS防護：使用 DOMPurify 淨化 HTML
-        calendarGrid.innerHTML = DOMPurify.sanitize('<div data-i18n="LOADING" class="col-span-full text-center text-gray-500 py-4">正在載入...</div>');
+        calendarGrid.innerHTML = DOMPurify.sanitize('<div data-i18n="LOADING" class="col-span-full text-center text-gray-500 dark:text-gray-400 py-4">正在載入...</div>');
         renderTranslations(calendarGrid);
+        // D13：載入中不要留著上個月的「本月累計時數」
+        if (calendarGrid.parentNode) {
+            calendarGrid.parentNode.querySelectorAll('.total-hours-row, .calendar-empty-note').forEach((el) => el.remove());
+        }
         try {
             const res = await callApifetch({
                 action: 'getCalendarSummary',
@@ -307,7 +318,14 @@ function renderCalendarWithData(year, month, today, records, calendarGrid, month
                 if (typeof isHoliday === 'function' && isHoliday(dk)) {
                     cell.classList.add('holiday-text');
                     const name = (typeof getHolidayName === 'function') ? getHolidayName(dk) : '';
-                    if (name) cell.title = name;
+                    if (name) {
+                        cell.title = name;
+                        // D15：假日表晚到時，讀屏用的 aria-label 也要補上假日名稱
+                        const label = cell.getAttribute('aria-label') || '';
+                        if (label && !label.includes(name)) {
+                            cell.setAttribute('aria-label', label.replace(dk, `${dk} ${name}`));
+                        }
+                    }
                 }
             });
         });
@@ -454,9 +472,15 @@ function renderCalendarWithData(year, month, today, records, calendarGrid, month
             dayCell.setAttribute('role', 'button');
             dayCell.setAttribute('tabindex', '0');
             const holidayName = dayCell.title || '';
-            dayCell.setAttribute(
-                'aria-label',
-                holidayName ? `${dateKey} ${holidayName}` : dateKey);
+            // D15：aria-label 原本只有日期，讀屏聽不出這天是缺卡、審核中還是正常
+            const dayReason = todayRecords.length > 0 ? todayRecords[0].reason : '';
+            const statusText = dayReason ? tOr(dayReason, '') : '';
+            dayCell.setAttribute('aria-label', [
+                dateKey,
+                isToday ? tOr('CAL_LEGEND_TODAY', '今天') : '',
+                holidayName,
+                statusText,
+            ].filter(Boolean).join(' '));
         } else {
             dayCell.setAttribute('aria-disabled', 'true');
         }
@@ -816,21 +840,28 @@ async function renderDailyRecords(dateKey) {
                         const userNote = (r.note && r.note !== '系統請假記錄') ? r.note : '';
 
                         li.classList.add('bg-orange-50', 'dark:bg-orange-900/40'); // 請假/休假顏色（橙色系）
+                        // D20：有附證明照片的假單加一個小標記（後端紀錄帶 hasProof 才會出現）
+                        const proofBadge = r.hasProof
+                            ? `<span class="ml-1 px-2 py-0.5 text-xs font-medium rounded-full bg-sky-100 dark:bg-sky-900/60 text-sky-800 dark:text-sky-100">📎 ${escapeHtml(tOr('BADGE_PROOF_ATTACHED', '已附證明'))}</span>`
+                            : '';
                         // ✅ XSS防護：使用者輸入先 escapeHtml，再過 DOMPurify
+                        // D5：次要文字在有色底上對比不足（深色 1.9～2.9），改 gray-600 / gray-200
                         const leaveHtml = `
                         <p class="font-medium text-gray-800 dark:text-white">${escapeHtml(leaveType)}${kindText ? '・' + escapeHtml(kindText) : ''}
-                            <span class="ml-1 font-bold ${statusCls}">${escapeHtml(t(statusKey))}</span></p>
-                        <p class="text-sm text-gray-500 dark:text-gray-400">${escapeHtml(t('LEAVE_REQUEST_RECORD'))}</p>
-                        ${userNote ? `<p class="text-sm text-gray-500 dark:text-gray-400 break-words"><span data-i18n="RECORD_NOTE_PREFIX">備註：</span>${escapeHtml(userNote)}</p>` : ''}
+                            <span class="ml-1 font-bold ${statusCls}">${escapeHtml(t(statusKey))}</span>${proofBadge}</p>
+                        <p class="text-sm text-gray-600 dark:text-gray-200">${escapeHtml(t('LEAVE_REQUEST_RECORD'))}</p>
+                        ${userNote ? `<p class="text-sm text-gray-600 dark:text-gray-200 break-words"><span data-i18n="RECORD_NOTE_PREFIX">備註：</span>${escapeHtml(userNote)}</p>` : ''}
                     `;
                         li.innerHTML = DOMPurify.sanitize(leaveHtml);
                     } else {
                         // 普通打卡記錄：顯示時間、位置等
                         // 根據 type 設定不同顏色
+                        // D5：深色底原本是 blue-700 / green-700，上面的灰字對比只有 1.9～2.9；
+                        // 改成和請假列同一套「900/40」深底
                         if (r.type === '上班') {
-                            li.classList.add('bg-blue-50', 'dark:bg-blue-700'); // 上班顏色（藍色系）
+                            li.classList.add('bg-blue-50', 'dark:bg-blue-900/40'); // 上班顏色（藍色系）
                         } else if (r.type === '下班') {
-                            li.classList.add('bg-green-50', 'dark:bg-green-700'); // 下班顏色（綠色系）
+                            li.classList.add('bg-green-50', 'dark:bg-green-900/40'); // 下班顏色（綠色系）
                         } else {
                             li.classList.add('bg-gray-50', 'dark:bg-gray-700'); // 其他類型（灰色系）
                         }
@@ -850,10 +881,23 @@ async function renderDailyRecords(dateKey) {
 
                         // 產生單一打卡記錄的 HTML
                         // ✅ XSS防護：使用 DOMPurify 淨化 HTML
+                        // D3：補卡的審核狀態要看得出來；被退回的不是有效紀錄 → 淡色＋刪除線
+                        const isRejected = r.audit === 'x';
+                        const auditBadge = r.audit === '?'
+                            ? `<span class="px-2 py-0.5 ml-2 text-xs font-bold rounded-full bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-100">${escapeHtml(t('STATUS_PENDING'))}</span>`
+                            : (isRejected
+                                ? `<span class="px-2 py-0.5 ml-2 text-xs font-bold rounded-full bg-red-100 dark:bg-red-900/60 text-red-800 dark:text-red-100">${escapeHtml(t('STATUS_REJECTED'))}</span>`
+                                : '');
+                        const strike = isRejected ? ' line-through' : '';
+                        if (isRejected) {
+                            // 整列換成中性灰底，不再像一筆有效的上班／下班
+                            li.classList.remove('bg-blue-50', 'dark:bg-blue-900/40', 'bg-green-50', 'dark:bg-green-900/40');
+                            li.classList.add('daily-record-rejected', 'bg-gray-100', 'dark:bg-gray-700');
+                        }
                         const punchHtml = `
-                        <p class="font-medium text-gray-800 dark:text-white">${r.time} - ${t(typeKey)}${sourceBadge}</p>
-                        <p class="text-sm text-gray-500 dark:text-gray-400">${escapeHtml(locationDisplay)}</p>
-                        <p class="text-sm text-gray-500 dark:text-gray-400"><span data-i18n="RECORD_NOTE_PREFIX">備註：</span>${escapeHtml(r.note)}</p>
+                        <p class="font-medium text-gray-800 dark:text-white"><span class="${isRejected ? 'line-through text-gray-600 dark:text-gray-300' : ''}">${escapeHtml(r.time)} - ${escapeHtml(t(typeKey))}</span>${sourceBadge}${auditBadge}</p>
+                        <p class="text-sm text-gray-600 dark:text-gray-200${strike}">${escapeHtml(locationDisplay)}</p>
+                        <p class="text-sm text-gray-600 dark:text-gray-200${strike}"><span data-i18n="RECORD_NOTE_PREFIX">備註：</span>${escapeHtml(r.note)}</p>
                     `;
                         li.innerHTML = DOMPurify.sanitize(punchHtml);
                     }
@@ -864,14 +908,14 @@ async function renderDailyRecords(dateKey) {
 
                 // 在卡片列表外部顯示系統判斷與時數
                 const externalInfo = document.createElement('div');
-                externalInfo.className = 'daily-summary mt-4 p-3 bg-gray-100 dark:bg-gray-600 rounded-lg';
+                externalInfo.className = 'daily-summary mt-4 p-3 bg-gray-100 dark:bg-gray-700 rounded-lg'; // D5：gray-600 底配灰字只有 2.9
 
                 let hoursHtml = '';
                 if (dailyRecord.hours > 0) {
                     // U-L5：單位走 i18n（admin.js 同處已用 UNIT_HOURS）
                     const hoursUnit = (typeof t === 'function' && t('UNIT_HOURS')) || '小時';
                     hoursHtml = `
-                    <p class="text-sm text-gray-500 dark:text-gray-400">
+                    <p class="text-sm text-gray-600 dark:text-gray-200">
                         <span data-i18n="RECORD_HOURS_PREFIX">當日工作時數：</span>
                         ${dailyRecord.hours} ${hoursUnit}
                     </p>
@@ -880,7 +924,7 @@ async function renderDailyRecords(dateKey) {
 
                 // ✅ XSS防護：使用 DOMPurify 淨化 HTML
                 const externalInfoHtml = `
-                <p class="text-sm text-gray-500 dark:text-gray-400">
+                <p class="text-sm text-gray-600 dark:text-gray-200">
                     <span data-i18n="RECORD_REASON_PREFIX">系統判斷：</span>
                     ${t(dailyRecord.reason)}
                 </p>
@@ -991,7 +1035,15 @@ function _appendMakeupButtonToDailyCard(container, dateKey, dayRecords) {
     if (!showMakeup && !showLeave) return;
 
     // 按鈕都帶 class 'from-calendar'；make-up.js 以事件委派接手，表單開在獨立彈窗
-    // reason 給 STATUS_BOTH_MISSING → 補打卡走「全日」UI；請假不看 reason
+    // D2：reason 依該日實際缺的卡決定（和異常清單一致），補卡表單的預設模式跟著走。
+    // 以前寫死 STATUS_BOTH_MISSING → 一律預設補全日，只缺下班照送會多一筆上班補卡。
+    // 被退回的補卡與假單不算有效的卡；上下班都有（雙班再補）或都沒有 → 維持全日。
+    const validPunches = (Array.isArray(dayRecords) ? dayRecords : [])
+        .filter((r) => r && !_isLeaveRecord(r) && r.audit !== 'x');
+    const hasIn = validPunches.some((r) => r.type === '上班');
+    const hasOut = validPunches.some((r) => r.type === '下班');
+    const makeupReason = (hasIn && !hasOut) ? 'STATUS_PUNCH_OUT_MISSING'
+        : ((!hasIn && hasOut) ? 'STATUS_PUNCH_IN_MISSING' : 'STATUS_BOTH_MISSING');
     const group = document.createElement('div');
     group.className = `calendar-action-group grid ${showMakeup && showLeave ? 'grid-cols-2' : 'grid-cols-1'} gap-2 mt-3`;
 
@@ -1002,7 +1054,7 @@ function _appendMakeupButtonToDailyCard(container, dateKey, dayRecords) {
             `${cls} from-calendar px-2 py-2 text-sm font-medium rounded-lg border transition ` +
             color;
         b.dataset.date = dateKey;
-        b.dataset.reason = 'STATUS_BOTH_MISSING';
+        b.dataset.reason = makeupReason;
         b.setAttribute('data-i18n', i18nKey);
         b.textContent = fallback;
         return b;
@@ -1058,6 +1110,7 @@ if (typeof window !== 'undefined') {
  * @param {string} [opts.labelledBy]   標題元素 id（供 aria-labelledby）
  * @returns {Function} 包好的 close：會先解除監聽並還原焦點
  */
+const _modalA11yStack = []; // 目前開著的 modal（最後一個是最上層）
 function attachModalA11y(modal, close, opts = {}) {
     if (!modal) return close;
     const previouslyFocused = (typeof document !== 'undefined')
@@ -1074,8 +1127,22 @@ function attachModalA11y(modal, close, opts = {}) {
     const focusables = () => Array.from(modal.querySelectorAll(FOCUSABLE))
         .filter((el) => el.offsetParent !== null || el === document.activeElement);
 
+    // D15：Esc 原本只綁在 modal 上，焦點不在裡面（背景分頁、點了遮罩、focus 失敗）就收不到，
+    // 「修改補卡申請」因此關不掉。改成 document 也聽；只有最上層的 modal 回應，
+    // 而且確認框（#confirm-dialog）開著時讓給它處理。
+    const onDocKeydown = (e) => {
+        if (e.key !== 'Escape' && e.key !== 'Esc') return;
+        if (e.defaultPrevented) return;
+        if (_modalA11yStack[_modalA11yStack.length - 1] !== modal) return;
+        const confirmDlg = document.getElementById('confirm-dialog');
+        if (confirmDlg && confirmDlg.style.display === 'flex') return;
+        e.preventDefault();
+        wrappedClose();
+    };
+
     const onKeydown = (e) => {
         if (e.key === 'Escape' || e.key === 'Esc') {
+            if (e.defaultPrevented) return; // 呼叫端自己先處理過了
             e.preventDefault();
             wrappedClose();
             return;
@@ -1096,6 +1163,9 @@ function attachModalA11y(modal, close, opts = {}) {
 
     function wrappedClose() {
         modal.removeEventListener('keydown', onKeydown);
+        document.removeEventListener('keydown', onDocKeydown);
+        const stackIdx = _modalA11yStack.indexOf(modal);
+        if (stackIdx >= 0) _modalA11yStack.splice(stackIdx, 1);
         try { close(); } catch (err) { console.error('modal close 失敗:', err); }
         // 關閉後把焦點還給開啟它的按鈕，鍵盤使用者不用從頭 Tab
         if (previouslyFocused && typeof previouslyFocused.focus === 'function'
@@ -1105,6 +1175,8 @@ function attachModalA11y(modal, close, opts = {}) {
     }
 
     modal.addEventListener('keydown', onKeydown);
+    document.addEventListener('keydown', onDocKeydown);
+    _modalA11yStack.push(modal);
 
     // 開啟時把焦點移進 modal
     const target = (opts.initialFocus && modal.querySelector(opts.initialFocus))
@@ -1166,6 +1238,7 @@ const switchTab = (tabId, opts = {}) => {
         if (!btnElement) return;
         btnElement.classList.replace('bg-indigo-600', 'bg-gray-200');
         btnElement.classList.replace('text-white', 'text-gray-600');
+        btnElement.setAttribute('aria-selected', 'false'); // D15
     });
 
     // 3. 顯示新頁籤並新增 active 類別
@@ -1179,6 +1252,7 @@ const switchTab = (tabId, opts = {}) => {
     if (newBtnElement) {
         newBtnElement.classList.replace('bg-gray-200', 'bg-indigo-600');
         newBtnElement.classList.replace('text-gray-600', 'text-white');
+        newBtnElement.setAttribute('aria-selected', 'true'); // D15
     }
 
     // 4b. 寫入瀏覽器歷史，讓返回鍵回到上一個分頁而不是離開 App

@@ -167,7 +167,9 @@ html.dark .btn-secondary:hover {
 @layer components {
     .notification {
         position: fixed;
-        top: 1rem;
+        /* D19：原本 top:1rem 會蓋住頁首右上角的深色模式與登出鈕（以及登入頁的語言選單），
+           往下移到頁首按鈕下方 */
+        top: calc(env(safe-area-inset-top, 0px) + 6rem);
         right: 1rem;
         /* A7：要在所有彈窗之上（補卡彈窗 60、管理員彈窗 1200、確認框 9999、定位引導 10000、
            頂端進度條 10050），否則彈窗裡送出失敗的提示會被遮罩蓋住看不到 */
@@ -303,7 +305,8 @@ html.dark .btn-secondary:hover {
 .day-cell.holiday-text.pending-virtual,
 .day-cell.holiday-text.approved-virtual,
 .day-cell.holiday-text.pending-adjustment {
-    color: #ef4444 !important;
+    /* D5：原本 #ef4444 疊在有色格子上只有 2.55～3.4；red-800 在所有狀態底色上都 ≥ 5.6 */
+    color: #991b1b !important;
     font-weight: bold;
 }
 
@@ -387,8 +390,19 @@ html.dark .day-cell.holiday-text.abnormal-day,
 html.dark .day-cell.holiday-text.pending-virtual,
 html.dark .day-cell.holiday-text.approved-virtual,
 html.dark .day-cell.holiday-text.pending-adjustment {
-    color: #fb7185 !important;
+    /* D5：原本 #fb7185 在深色有色格子上只有 1.86～2.85；rose-200 在各狀態底色上 ≥ 5（今天的綠底另見下方） */
+    color: #fecdd3 !important;
     font-weight: bold;
+}
+
+/* D5：深色「今天」是 green-700 底，rose-200 只有 3.56，改 rose-50（4.57） */
+html.dark .day-cell.holiday-text.today {
+    color: #fff1f2 !important;
+}
+
+/* D5：登入頁的 logo 是黑色透明底 PNG，深色模式下等於看不見 → 反白 */
+html.dark .main-image {
+    filter: invert(1);
 }
 
 html.dark .day-cell:hover {
@@ -523,7 +537,8 @@ html.dark .calendar-legend {
 }
 
 .makeup-modal-backdrop {
-    position: absolute;
+    /* D4：原本 absolute，彈窗比畫面高往下捲時遮罩會跟著被捲走，露出底下的頁面 */
+    position: fixed;
     inset: 0;
     background-color: rgba(0, 0, 0, 0.5);
     backdrop-filter: blur(2px);
@@ -586,6 +601,36 @@ html.dark .makeup-modal-panel {
 #makeup-modal-close,
 #my-req-edit-close {
     min-width: 44px;
+}
+
+/* D7：第二輪重測仍小於 44px 的觸控目標 ——
+   主分頁鈕（36）、今日補卡（36）、確認框取消／確認（36）、補卡與請假送出鈕（40）、
+   補卡／請假／修改申請的日期與備註輸入框（42）、拍照／選擇照片（38）、月曆日期格（40）。
+   月曆格寬度受 7 欄限制（375 寬約 39px），只補高度。 */
+#tab-dashboard-btn,
+#tab-monthly-btn,
+#tab-my-requests-btn,
+#tab-Form-btn,
+#tab-location-btn,
+#tab-admin-btn,
+#today-makeup-btn,
+#confirm-cancel-btn,
+#confirm-ok-btn,
+.submit-adjust-btn,
+.submit-leave-btn,
+#leaveProofPick,
+#leaveProofRemove,
+#adjustInTime,
+#adjustOutTime,
+#adjustDateTime,
+#adjustNote,
+#leaveReason,
+#my-req-edit-datetime,
+#my-req-edit-note,
+#my-req-edit-submit,
+#my-req-edit-cancel,
+.day-cell:not(.calendar-legend-swatch):not(.empty) {
+    min-height: 44px;
 }
 
 /* header 的語言 / 主題 / 登出 / 提醒開關（U-L13 重排後仍要維持可點面積）。 */

@@ -203,7 +203,7 @@ function _renderMakeupFormHtml(container, date, mode, showModeSelector, preset =
                     class="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm dark:bg-gray-700 dark:text-white focus:ring-indigo-500 focus:border-indigo-500">
             </div>`;
         buttonsHtml = `<button data-type="full" data-i18n="BTN_ADJUST_FULL"
-                                class="submit-adjust-btn w-full py-2 px-4 rounded-lg font-bold btn-secondary">
+                                class="submit-adjust-btn w-full py-2 px-4 rounded-lg font-bold btn-primary">
                             ${tt('BTN_ADJUST_FULL', '補全日打卡')}
                         </button>`;
     } else {
@@ -216,12 +216,12 @@ function _renderMakeupFormHtml(container, date, mode, showModeSelector, preset =
             </div>`;
         if (isIn) {
             buttonsHtml = `<button data-type="in" data-i18n="BTN_ADJUST_IN"
-                                    class="submit-adjust-btn w-full py-2 px-4 rounded-lg font-bold btn-secondary">
+                                    class="submit-adjust-btn w-full py-2 px-4 rounded-lg font-bold btn-primary">
                                 ${tt('BTN_ADJUST_IN', '補全上班打卡')}
                             </button>`;
         } else {
             buttonsHtml = `<button data-type="out" data-i18n="BTN_ADJUST_OUT"
-                                    class="submit-adjust-btn w-full py-2 px-4 rounded-lg font-bold btn-secondary">
+                                    class="submit-adjust-btn w-full py-2 px-4 rounded-lg font-bold btn-primary">
                                 ${tt('BTN_ADJUST_OUT', '補全下班打卡')}
                             </button>`;
         }
@@ -231,13 +231,13 @@ function _renderMakeupFormHtml(container, date, mode, showModeSelector, preset =
     const activeCls = 'bg-indigo-600 text-white';
     const inactiveCls = 'bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-600';
     const selectorHtml = showModeSelector ? `
-        <div class="grid grid-cols-3 gap-1 mb-3 p-1 bg-gray-100 dark:bg-gray-800 rounded-lg">
+        <div class="grid grid-cols-3 gap-1 mb-3 p-1 bg-gray-100 dark:bg-gray-800 rounded-lg" role="group">
             <button type="button" class="makeup-mode-btn px-2 py-1 rounded text-sm font-medium transition ${isIn ? activeCls : inactiveCls}"
-                    data-mode="in" data-date="${date}" data-i18n="MAKEUP_MODE_IN_ONLY">${tt('MAKEUP_MODE_IN_ONLY', '只補上班')}</button>
+                    data-mode="in" data-date="${date}" aria-pressed="${isIn}" data-i18n="MAKEUP_MODE_IN_ONLY">${tt('MAKEUP_MODE_IN_ONLY', '只補上班')}</button>
             <button type="button" class="makeup-mode-btn px-2 py-1 rounded text-sm font-medium transition ${isOut ? activeCls : inactiveCls}"
-                    data-mode="out" data-date="${date}" data-i18n="MAKEUP_MODE_OUT_ONLY">${tt('MAKEUP_MODE_OUT_ONLY', '只補下班')}</button>
+                    data-mode="out" data-date="${date}" aria-pressed="${isOut}" data-i18n="MAKEUP_MODE_OUT_ONLY">${tt('MAKEUP_MODE_OUT_ONLY', '只補下班')}</button>
             <button type="button" class="makeup-mode-btn px-2 py-1 rounded text-sm font-medium transition ${isFull ? activeCls : inactiveCls}"
-                    data-mode="full" data-date="${date}" data-i18n="MAKEUP_MODE_FULL">${tt('MAKEUP_MODE_FULL', '補全日')}</button>
+                    data-mode="full" data-date="${date}" aria-pressed="${isFull}" data-i18n="MAKEUP_MODE_FULL">${tt('MAKEUP_MODE_FULL', '補全日')}</button>
         </div>` : '';
 
     // 補卡原因快選：一排 chip，點一下就選好（手機上比下拉選單快）；值存在隱藏欄位
@@ -261,16 +261,12 @@ function _renderMakeupFormHtml(container, date, mode, showModeSelector, preset =
 
     // A21：使用者自己開的補卡（今日補卡／月曆明細）用中性標題；
     // 只有異常清單帶進來的（系統判定缺哪一張）才寫「未打上班卡」。
-    if (showModeSelector) {
-        formTitle = date === _makeupLocalDateKey()
-            ? tt('BTN_TODAY_MAKEUP', '今日補卡')
-            : tt('MAKEUP_FORM_DATE_LABEL', '補卡日期');
-    }
+    if (showModeSelector) formTitle = _makeupNeutralTitle(date);
 
     const formHtml = `
         <div class="p-4 fade-in ">
             ${selectorHtml}
-            <p class="font-semibold mb-2">${formTitle}：<span class="text-indigo-600">${date}</span></p>
+            <p class="font-semibold mb-2"><span class="makeup-form-title-label" data-neutral="${showModeSelector ? '1' : ''}">${formTitle}</span>：<span class="makeup-form-date text-indigo-700 dark:text-indigo-300">${date}</span></p>
             <div id="timeInputsContainer">${inputsHtml}</div>
             ${reasonHtml}
             <div class="grid grid-cols-1 sm:grid-cols-1 gap-2">${buttonsHtml}</div>
@@ -298,6 +294,29 @@ function _renderMakeupFormHtml(container, date, mode, showModeSelector, preset =
     const noteEl = container.querySelector('#adjustNote');
     if (noteEl && preset.note) noteEl.value = preset.note;
 }
+
+/** A21：使用者自己開的補卡表單標題 —— 補今天寫「今日補卡」，其他日子寫「補卡日期」 */
+function _makeupNeutralTitle(date) {
+    return date === _makeupLocalDateKey()
+        ? tOr('BTN_TODAY_MAKEUP', '今日補卡')
+        : tOr('MAKEUP_FORM_DATE_LABEL', '補卡日期');
+}
+
+// D14：表單標題寫著某一天，使用者把日期改掉後標題要跟著變，
+// 否則標題說 12/18、實際送出的是 12/17。（補全日以上班時間的日期為準）
+document.addEventListener('change', (e) => {
+    const el = e.target;
+    if (!el || (el.id !== 'adjustDateTime' && el.id !== 'adjustInTime')) return;
+    const host = el.closest('#makeup-modal-form-container');
+    const newDate = String(el.value || '').slice(0, 10);
+    if (!host || !/^\d{4}-\d{2}-\d{2}$/.test(newDate)) return;
+    const dateEl = host.querySelector('.makeup-form-date');
+    if (dateEl) dateEl.textContent = newDate;
+    const labelEl = host.querySelector('.makeup-form-title-label');
+    if (labelEl && labelEl.dataset.neutral) labelEl.textContent = _makeupNeutralTitle(newDate);
+    // 之後切換 上班／下班／全日 會整個重畫，要用新的日期
+    host.querySelectorAll('.makeup-mode-btn').forEach((b) => { b.dataset.date = newDate; });
+});
 
 /** 讀取表單目前的原因代碼與備註（給 mode 切換保留用） */
 function _readMakeupFormPreset(container) {
@@ -328,6 +347,8 @@ function _selectMakeupReason(container, code) {
 // 每次開「請假」表單時重置為 null
 let _pendingLeaveProof = null;
 
+let _makeupModalOpener = null; // D15：開啟補卡彈窗前的焦點所在
+
 /**
  * 開啟月曆 modal 並回傳 modal 內表單容器
  * @param {string} [titleKey] i18n 鍵（補打卡 / 請假 / 休假各自標題），預設補卡申請
@@ -336,8 +357,12 @@ let _pendingLeaveProof = null;
 function _openMakeupModal(titleKey, titleFallback) {
     const modal = document.getElementById('makeup-modal');
     if (!modal) return null;
+    // D15：記住是誰開的，關閉後把焦點還回去；開啟後焦點移進彈窗（讀屏與鍵盤才知道換畫面了）
+    if (modal.style.display === 'none') _makeupModalOpener = document.activeElement;
     modal.style.display = 'flex';
     document.body.style.overflow = 'hidden';
+    const closeBtn = document.getElementById('makeup-modal-close');
+    if (closeBtn) { try { closeBtn.focus({ preventScroll: true }); } catch (_) { /* ignore */ } }
     const titleEl = document.getElementById('makeup-modal-title');
     if (titleEl) {
         const key = titleKey || 'MAKEUP_MODAL_TITLE';
@@ -461,10 +486,17 @@ function _leaveProofSectionHtml() {
 function _closeMakeupModal() {
     const modal = document.getElementById('makeup-modal');
     if (!modal) return;
+    const wasOpen = modal.style.display !== 'none';
     modal.style.display = 'none';
     document.body.style.overflow = '';
     const c = document.getElementById('makeup-modal-form-container');
     if (c) c.replaceChildren();
+    // D15：焦點還給開啟它的按鈕（按鈕可能已被重畫移除，先確認還在）
+    const opener = _makeupModalOpener;
+    _makeupModalOpener = null;
+    if (wasOpen && opener && typeof opener.focus === 'function' && document.contains(opener)) {
+        try { opener.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
+    }
 }
 
 // 點 backdrop / 關閉按鈕關閉 modal
@@ -535,7 +567,7 @@ function _renderLeaveFormHtml(container, date) {
     // 後端 _helpers.js normalizeLeaveKind() 會把代碼正規化成中文再存。
     const formHtml = `
         <div class="p-4 fade-in">
-            <p class="font-semibold mb-2 text-orange-600">${esc(tOr('LEAVE_TITLE', '請假：'))}<span class="text-orange-600">${esc(date)}</span></p>
+            <p class="font-semibold mb-2 text-orange-700 dark:text-orange-300">${esc(tOr('LEAVE_TITLE', '請假：'))}<span>${esc(date)}</span></p>
             <div class="form-group mb-3">
                 <label for="leaveReason" class="block text-sm font-medium text-gray-700 mb-1 dark:text-gray-300">${esc(tOr('LEAVE_REASON_LABEL', '請假原因：'))}</label>
                 <select id="leaveReason" required
@@ -562,7 +594,7 @@ function _renderLeaveFormHtml(container, date) {
             </div>
             ${_leaveProofSectionHtml()}
             <button data-type="leave" data-date="${esc(date)}"
-                    class="submit-leave-btn w-full py-2 px-4 rounded-lg font-bold bg-orange-500 hover:bg-orange-600 text-white">
+                    class="submit-leave-btn w-full py-2 px-4 rounded-lg font-bold bg-orange-700 hover:bg-orange-800 text-white">
                 ${esc(tOr('SUBMIT_LEAVE', '提交請假'))}
             </button>
         </div>
@@ -788,7 +820,7 @@ function bindPunchEvents() {
                         }, "loadingMsg");
 
                         if (!inRes.ok) {
-                            const msg = t(inRes.code || "UNKNOWN_ERROR", inRes.params || {});
+                            const msg = resCodeText(inRes);
                             showNotification(t("MSG_PUNCH_IN_FAILED", { msg: msg }), "error");
                             return;
                         }
@@ -812,7 +844,7 @@ function bindPunchEvents() {
                     } else {
                         // 下班失敗：上班已經送出去了，所以把表單自動切成「只補下班」，
                         // 使用者按第二次就只會補下班，不會再送一次上班。
-                        const msg = t(outRes.code || "UNKNOWN_ERROR", outRes.params || {});
+                        const msg = resCodeText(outRes);
                         showNotification(tOr("MSG_PUNCH_IN_SENT_RETRY_OUT",
                             "上班補卡已送出，只差下班：{msg}。請確認下班時間後再送一次。", { msg }), "warning");
                         _renderMakeupFormHtml(hostContainer, dayKey, 'out', true,
@@ -832,7 +864,7 @@ function bindPunchEvents() {
                         note: noteText,
                         reason: makeupReason,
                     }, "loadingMsg");
-                    const msg = t(res.code || "UNKNOWN_ERROR", res.params || {});
+                    const msg = resCodeText(res);
                     showNotification(msg, res.ok ? "success" : "error");
 
                     if (res.ok) {

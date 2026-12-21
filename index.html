@@ -434,22 +434,23 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
         <div id="main-app" class="fade-in" style="display: none;">
             <!-- Tab Navigation -->
             <!-- flex-wrap + nowrap：管理員可見 6 顆 tab，手機寬度換行成多列，避免文字被壓成直排（比照 admin 子分頁列寫法）-->
-            <div class="flex justify-center flex-wrap gap-2 mb-6">
-                <button id="tab-dashboard-btn" data-i18n="TAB_DASHBOARD"
+            <!-- D15：role=tablist / tab + aria-selected（ui.js switchTab 切換時同步更新） -->
+            <div class="flex justify-center flex-wrap gap-2 mb-6" role="tablist">
+                <button id="tab-dashboard-btn" type="button" role="tab" aria-selected="true" data-i18n="TAB_DASHBOARD"
                     class="py-2 px-4 rounded-full font-bold text-sm text-white bg-indigo-600"
                     style="white-space: nowrap;">儀表板</button>
-                <button id="tab-monthly-btn" data-i18n="TAB_MONTHLY"
+                <button id="tab-monthly-btn" type="button" role="tab" aria-selected="false" data-i18n="TAB_MONTHLY"
                     class="py-2 px-4 rounded-full font-bold text-sm text-gray-600 bg-gray-200"
                     style="white-space: nowrap;">月份檢視</button>
-                <button id="tab-my-requests-btn" data-i18n="TAB_MY_REQUESTS"
+                <button id="tab-my-requests-btn" type="button" role="tab" aria-selected="false" data-i18n="TAB_MY_REQUESTS"
                     class="py-2 px-4 rounded-full font-bold text-sm text-gray-600 bg-gray-200"
                     style="white-space: nowrap;">我的申請</button>
-                <button id="tab-Form-btn" data-i18n="TAB_FORM" style="display: none; white-space: nowrap;"
+                <button id="tab-Form-btn" type="button" role="tab" aria-selected="false" data-i18n="TAB_FORM" style="display: none; white-space: nowrap;"
                     class="py-2 px-4 rounded-full font-bold text-sm text-gray-600 bg-gray-200">表單申請</button>
-                <button id="tab-location-btn" data-i18n="TAB_LOCATION"
+                <button id="tab-location-btn" type="button" role="tab" aria-selected="false" data-i18n="TAB_LOCATION"
                     class="py-2 px-4 rounded-full font-bold text-sm text-gray-600 bg-gray-200"
                     style="display: none; white-space: nowrap;">定位</button>
-                <button id="tab-admin-btn" data-i18n="TAB_ADMIN"
+                <button id="tab-admin-btn" type="button" role="tab" aria-selected="false" data-i18n="TAB_ADMIN"
                     class="py-2 px-4 rounded-full font-bold text-sm text-gray-600 bg-gray-200"
                     style="display: none; white-space: nowrap;">管理員</button>
             </div>
@@ -595,7 +596,7 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                     </p>
 
                     <!-- 篩選 chip：待審核 / 已核准 / 已退回 -->
-                    <div id="my-requests-filter" class="flex gap-2 mb-4">
+                    <div id="my-requests-filter" class="flex flex-wrap gap-2 mb-4">
                         <button data-filter="?"
                             class="my-req-filter-btn px-3 py-1 rounded-full text-sm font-medium bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-200 ring-2 ring-amber-500"
                             data-i18n="MY_REQUESTS_FILTER_PENDING">待審核</button>
@@ -833,31 +834,41 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                                         </div>
                                     </div>
 
-                                    <!-- Phase L7：薪資估算（員工有薪資設定才顯示）-->
-                                    <div id="kpi-salary-estimation" class="kpi-salary-grid" style="display:none;">
-                                        <div class="kpi-salary-cell">
-                                            <div class="kpi-salary-label">
-                                                <i class="fas fa-money-bill-wave mr-1 text-emerald-500"></i>
-                                                <span data-i18n="LABOR_GROSS_PAY">應發薪資</span>
-                                            </div>
-                                            <div class="kpi-salary-value" id="kpi-salary-gross">--</div>
-                                        </div>
-                                        <div class="kpi-salary-cell">
-                                            <div class="kpi-salary-label">
-                                                <i class="fas fa-minus-circle mr-1 text-rose-500"></i>
-                                                <span data-i18n="LABOR_DEDUCTION_TOTAL">自付扣繳</span>
-                                            </div>
-                                            <div class="kpi-salary-value kpi-salary-deduct" id="kpi-salary-deduct">--</div>
-                                        </div>
-                                        <div class="kpi-salary-cell">
-                                            <div class="kpi-salary-label">
-                                                <i class="fas fa-wallet mr-1 text-indigo-500"></i>
-                                                <span data-i18n="LABOR_NET_PAY">實領薪資</span>
-                                            </div>
-                                            <div class="kpi-salary-value kpi-salary-net" id="kpi-salary-net">--</div>
-                                        </div>
-                                    </div>
                                 </details>
+
+                                <!-- E1：當月資料取不到時的錯誤（admin.js renderEmployeeKpi 控制顯示） -->
+                                <p id="kpi-load-error" role="alert" style="display:none;"
+                                    class="mt-3 text-sm font-semibold text-red-700 dark:text-red-300"></p>
+
+                                <!-- Phase L7：薪資估算（員工有薪資設定才顯示）。E13：放在收合區外，不用展開就看得到 -->
+                                <div id="kpi-salary-estimation" class="kpi-salary-grid" style="display:none;">
+                                    <div class="kpi-salary-cell">
+                                        <div class="kpi-salary-label">
+                                            <i class="fas fa-money-bill-wave mr-1 text-emerald-500"></i>
+                                            <span data-i18n="LABOR_GROSS_PAY">應發薪資</span>
+                                        </div>
+                                        <div class="kpi-salary-value" id="kpi-salary-gross">--</div>
+                                    </div>
+                                    <div class="kpi-salary-cell">
+                                        <div class="kpi-salary-label">
+                                            <i class="fas fa-minus-circle mr-1 text-rose-500"></i>
+                                            <span data-i18n="ADMIN_SALARY_DEDUCT_TOTAL">應扣合計</span>
+                                        </div>
+                                        <div class="kpi-salary-value kpi-salary-deduct" id="kpi-salary-deduct">--</div>
+                                    </div>
+                                    <div class="kpi-salary-cell">
+                                        <div class="kpi-salary-label">
+                                            <i class="fas fa-wallet mr-1 text-indigo-500"></i>
+                                            <span data-i18n="LABOR_NET_PAY">實領薪資</span>
+                                        </div>
+                                        <div class="kpi-salary-value kpi-salary-net" id="kpi-salary-net">--</div>
+                                    </div>
+                                </div>
+                                <!-- E2：整月不在職 / 月中到職離職未折算的提醒（admin.js 控制顯示與文字） -->
+                                <div id="kpi-salary-note" role="note" style="display:none;"
+                                    class="mt-3 p-3 rounded-lg text-sm font-semibold bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200">
+                                    <i class="fas fa-exclamation-triangle mr-1"></i><span id="kpi-salary-note-text"></span>
+                                </div>
                             </div>
 
                             <!-- B3. 月曆卡（桌機跨 2col + 2row，讓右側填連續上工/請假統計）-->
@@ -945,11 +956,11 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                                 </h3>
                                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                     <div class="flex flex-col gap-2">
-                                        <button id="export-admin-month-excel-btn" data-i18n="BTN_EXPORT_MONTH_EXCEL"
+                                        <button id="export-admin-month-excel-btn" type="button"
                                             class="w-full py-3 px-4 rounded-lg font-bold bg-green-100 hover:bg-green-200 text-green-800 dark:bg-green-700 dark:hover:bg-green-600 dark:text-white border border-green-300 dark:border-green-700 transition">
-                                            <i class="fas fa-calendar-alt mr-2"></i>匯出月曆 Excel
+                                            <i class="fas fa-list mr-2"></i><span data-i18n="BTN_EXPORT_MONTH_EXCEL">匯出打卡明細 Excel</span>
                                         </button>
-                                        <p class="text-xs text-gray-500 dark:text-gray-400" data-i18n="HINT_EXPORT_MONTH_EXCEL">含月曆打卡紀錄，適合快速查閱每日出勤狀況。</p>
+                                        <p class="text-xs text-gray-500 dark:text-gray-400" data-i18n="HINT_EXPORT_MONTH_EXCEL">逐筆列出本月每一次打卡（日期、時間、類型、地點、備註、審核狀態）。</p>
                                     </div>
                                     <div class="flex flex-col gap-2">
                                         <button type="button" id="export-detailed-payroll-btn"
@@ -957,7 +968,7 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                                             <i class="fas fa-file-excel mr-2"></i>
                                             <span data-i18n="BTN_EXPORT_DETAILED_PAYROLL">匯出本月詳細薪資 Excel</span>
                                         </button>
-                                        <p class="text-xs text-gray-500 dark:text-gray-400" data-i18n="HINT_EXPORT_DETAILED_PAYROLL">含每日打卡、各班次工時、扣休息分鐘、勞基法各段時數、應發工資、勞健保扣繳明細與計算規則說明（共 3 個 sheet）。</p>
+                                        <p class="text-xs text-gray-500 dark:text-gray-400" data-i18n="HINT_EXPORT_DETAILED_PAYROLL">含每日打卡、各班次工時、扣休息分鐘、勞基法各段時數、應發工資、勞健保扣繳明細與計算規則說明（共 2 個工作表）。</p>
                                     </div>
                                 </div>
                             </div>
@@ -976,10 +987,10 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                         <!-- B31：第三層分頁用較小的膠囊（與「申請紀錄」的分頁同一級）；B17：補 role=tab / aria-selected。
                              B19：「打卡政策」分頁沒有後端支援（勾選與儲存都沒作用），已整個移除。 -->
                         <div class="flex flex-wrap gap-2 mb-6 emp-setting-tabs" role="tablist">
-                            <button type="button" role="tab" aria-selected="true" class="emp-setting-tab py-1 px-3 rounded-full font-semibold text-xs text-gray-700 bg-gray-200 dark:text-gray-200 dark:bg-gray-700 aria-selected:text-white aria-selected:bg-indigo-600 dark:aria-selected:text-white dark:aria-selected:bg-indigo-600 active"
+                            <button type="button" role="tab" aria-selected="true" class="emp-setting-tab min-h-11 py-1 px-4 rounded-full font-semibold text-xs text-gray-700 bg-gray-200 dark:text-gray-200 dark:bg-gray-700 aria-selected:text-white aria-selected:bg-indigo-600 dark:aria-selected:text-white dark:aria-selected:bg-indigo-600 active"
                                 data-panel="account" data-i18n="EMPLOYEE_TAB_ACCOUNT"
                                 style="white-space: nowrap;">帳號權限</button>
-                            <button type="button" role="tab" aria-selected="false" class="emp-setting-tab py-1 px-3 rounded-full font-semibold text-xs text-gray-700 bg-gray-200 dark:text-gray-200 dark:bg-gray-700 aria-selected:text-white aria-selected:bg-indigo-600 dark:aria-selected:text-white dark:aria-selected:bg-indigo-600"
+                            <button type="button" role="tab" aria-selected="false" class="emp-setting-tab min-h-11 py-1 px-4 rounded-full font-semibold text-xs text-gray-700 bg-gray-200 dark:text-gray-200 dark:bg-gray-700 aria-selected:text-white aria-selected:bg-indigo-600 dark:aria-selected:text-white dark:aria-selected:bg-indigo-600"
                                 data-panel="salary" data-i18n="EMPLOYEE_TAB_SALARY"
                                 style="white-space: nowrap;">薪資與勞保</button>
                         </div>
@@ -1319,7 +1330,7 @@ Please credit "0J (Lin Jie / 0rigin1856)" when redistributing or modifying this 
                                 <span id="toggle-requests-icon">▼</span>
                             </button>
                         </div>
-                        <p data-i18n="PENDING_REQUESTS_DESCRIPTION" class="text-gray-500 mb-4 dark:text-gray-400">請處理員工提出的補打卡或虛擬卡請求。</p>
+                        <p data-i18n="PENDING_REQUESTS_DESCRIPTION" class="text-gray-500 mb-4 dark:text-gray-400">請處理員工送出的補打卡與請假／休假申請。</p>
                         <div id="pending-requests-content">
                             <div id="pending-requests-container">
                                 <div id="requests-loading" data-i18n="REQUESTS_LOADING"

@@ -42,8 +42,7 @@ function isPendingAbnormalRecord(record) {
  *
  * A18：
  *   - 整天沒紀錄的週末／國定假日不算異常（本來就不用上班）。
- *     ⚠️ 補班日：holidays-client 的 getDayKind 目前不分辨補班的週六（2026 全年沒有補班日），
- *     將來若恢復補班，要在 getDayKind 加判斷，這裡才會把補班日算回來。
+ *     補班日（D8）：getDayKind 會把「週末但來源標示非假日」的日子回成 workday，這裡照常列異常。
  *   - 今天只有上班卡不算異常（人還在上班，下班卡本來就還沒打）。
  *
  * @param {Array} dailyStatus 後端的每日狀態

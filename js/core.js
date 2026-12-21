@@ -327,6 +327,20 @@ function showConfirmDialog(message, options = {}) {
     });
 }
 
+/**
+ * D9：把後端回應的 code 轉成要顯示的訊息（成功碼與錯誤碼都走這裡）。
+ * 找不到翻譯時不再把代碼原樣丟給使用者（例：ERR_SOMETHING_NEW），
+ * 改顯示通用句「發生錯誤（代碼）」，代碼留著方便回報。
+ * @param {{code?: string, params?: object}} res 後端回應
+ * @returns {string}
+ */
+function resCodeText(res) {
+    const code = (res && res.code) || 'UNKNOWN_ERROR';
+    const text = (typeof t === 'function') ? t(code, (res && res.params) || {}) : code;
+    if (text && text !== code) return text;
+    return tOr('ERR_UNKNOWN_WITH_CODE', '發生錯誤（{code}），請稍後再試或聯絡管理員。', { code });
+}
+
 // ===================================
 // #region 5. 翻譯後備（key 還沒進 i18n 檔時不要把 key 秀給使用者）
 // ===================================
